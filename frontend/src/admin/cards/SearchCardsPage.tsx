@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 
-import { ApiError } from "../../api/errors";
+import { ApiError, failureMessage } from "../../api/errors";
 import { Alert, Button, SelectField, Spinner, TextField } from "../../ui";
 import { accessDeniedMessage } from "../accessMessages";
 import { BackToMenu } from "../BackToMenu";
@@ -32,7 +32,7 @@ function describeSearchError(error: unknown): {
     const field = searchFieldFromApi(error.field);
     return field ? { field, message: error.message } : { message: error.message };
   }
-  return { message: RETRY_MESSAGE };
+  return { message: failureMessage(error, RETRY_MESSAGE) };
 }
 
 /* Pantalla Buscar cartas: filtros, resultados y páginas siguientes. */

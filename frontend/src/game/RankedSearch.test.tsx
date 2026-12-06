@@ -194,3 +194,22 @@ it("conserva el conflicto del bot al abrir la partida asignada", async () => {
   expect(await screen.findByText("No se pudo aceptar la oferta del bot")).toBeVisible();
   expect(screen.getByText("La búsqueda ya encontró la partida match-1.")).toBeVisible();
 });
+
+it("muestra la referencia de un error del servidor al buscar partida", async () => {
+  const api = setup();
+  vi.mocked(api.enter).mockRejectedValueOnce(
+    new ApiError(
+      500,
+      "internal_error",
+      "Ocurrió un error inesperado.",
+      null,
+      "ref-500",
+    ),
+  );
+  await screen.findByLabelText("Deck");
+  fireEvent.change(screen.getByLabelText("Deck"), { target: { value: "deck-1" } });
+  fireEvent.click(screen.getByRole("button", { name: "Buscar partida" }));
+  expect(
+    await screen.findByText("Ocurrió un error inesperado. Referencia: ref-500"),
+  ).toBeVisible();
+});

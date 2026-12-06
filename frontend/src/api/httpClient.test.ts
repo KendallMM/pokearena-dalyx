@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { ApiError } from "./errors";
-import { createHttpClient } from "./httpClient";
+import { CORRELATION_HEADER, createHttpClient } from "./httpClient";
 
 function jsonResponse(body: unknown, init: ResponseInit = {}): Response {
   return new Response(JSON.stringify(body), {
@@ -146,5 +146,62 @@ describe("createHttpClient", () => {
     expect(init.headers["Idempotency-Key"]).toBe("key-1");
     expect(init.headers["Content-Type"]).toBeUndefined();
     expect(response.status).toBe(202);
+  });
+
+  describe("correlación", () => {
+    it("sends a new X-Correlation-ID with every request", async () => {
+      const fetchFn = vi.fn().mockImplementation(async () => jsonResponse({}));
+      const client = clientWith(fetchFn);
+      await client.getJson("/a");
+      await client.postJson("/b", {}, { "Idempotency-Key": "k" });
+      await client.postForm("/c", new FormData());
+      await client.deleteJson("/d");
+      await client.getCached("/e");
+
+      const ids = fetchFn.mock.calls.map(
+        ([, init]) => init.headers[CORRELATION_HEADER],
+      );
+      ids.forEach((id) => expect(id).toMatch(/^[0-9a-f]{32}$/));
+      expect(new Set(ids).size).toBe(ids.length);
+      expect(fetchFn.mock.calls[1]![1].headers["Idempotency-Key"]).toBe("k");
+      expect(fetchFn.mock.calls[1]![1].headers.Authorization).toBe("Bearer abc");
+    });
+
+    it("reads the reference from the header when the body is not JSON", async () => {
+      const fetchFn = vi.fn().mockResolvedValue(
+        new Response("<html>Bad gateway</html>", {
+          status: 502,
+          headers: { [CORRELATION_HEADER]: "proxy-ref-1" },
+        }),
+      );
+      const error = await failure(clientWith(fetchFn).getJson("/x"));
+      expect(error).toMatchObject({ status: 502, correlationId: "proxy-ref-1" });
+      expect(error.message).toMatch(/inesperado/);
+    });
+
+    it("prefers the reference of the error body", async () => {
+      const fetchFn = vi.fn().mockResolvedValue(
+        jsonResponse(
+          {
+            code: "service_unavailable",
+            message: "m",
+            field: null,
+            correlation_id: "b-1",
+          },
+          { status: 503, headers: { [CORRELATION_HEADER]: "h-1" } },
+        ),
+      );
+      const error = await failure(clientWith(fetchFn).getJson("/x"));
+      expect(error.correlationId).toBe("b-1");
+    });
+
+    it("keeps the sent reference when the network fails", async () => {
+      const fetchFn = vi.fn().mockRejectedValue(new TypeError("Failed to fetch"));
+      const error = await failure(clientWith(fetchFn).getJson("/x"));
+      expect(error.code).toBe("network_error");
+      expect(error.correlationId).toBe(
+        fetchFn.mock.calls[0]![1].headers[CORRELATION_HEADER],
+      );
+    });
   });
 });

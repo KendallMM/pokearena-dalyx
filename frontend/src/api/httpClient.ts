@@ -40,6 +40,21 @@ interface Options {
 const NETWORK_MESSAGE =
   "No se pudo conectar con el servidor. Revisa tu conexión e inténtalo de nuevo.";
 
+/** Cabecera que relaciona la solicitud con los logs del servidor. */
+export const CORRELATION_HEADER = "X-Correlation-ID";
+
+/** Identificador nuevo por solicitud: 32 caracteres hexadecimales, como el servidor. */
+export function newCorrelationId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID().replace(/-/g, "");
+  }
+  let id = "";
+  for (let index = 0; index < 32; index += 1) {
+    id += Math.floor(Math.random() * 16).toString(16);
+  }
+  return id;
+}
+
 /**
  * Cliente HTTP único de la interfaz: agrega la sesión, traduce los errores del
  * servidor a ApiError y maneja las consultas con ETag.
@@ -59,10 +74,16 @@ export function createHttpClient({
   }
 
   async function send(path: string, init: RequestInit): Promise<Response> {
+    const correlationId = newCorrelationId();
+    const headers = {
+      ...(init.headers as Record<string, string> | undefined),
+      [CORRELATION_HEADER]: correlationId,
+    };
     try {
-      return await doFetch(`${baseUrl}${path}`, init);
+      return await doFetch(`${baseUrl}${path}`, { ...init, headers });
     } catch {
-      throw new ApiError(0, "network_error", NETWORK_MESSAGE);
+      // Sin respuesta: la referencia es la que se envió, por si llegó al servidor.
+      throw new ApiError(0, "network_error", NETWORK_MESSAGE, null, correlationId);
     }
   }
 
@@ -71,14 +92,15 @@ export function createHttpClient({
     try {
       body = (await response.json()) as Partial<ApiErrorBody>;
     } catch {
-      // El cuerpo no es JSON: se usa un mensaje genérico según el estado.
+      // El cuerpo no es JSON (por ejemplo, un proxy): mensaje genérico según el estado.
     }
     return new ApiError(
       response.status,
       body.code ?? "unknown_error",
       body.message ?? "Ocurrió un error inesperado. Inténtalo de nuevo.",
       body.field ?? null,
-      body.correlation_id ?? null,
+      // Sin cuerpo JSON, la referencia sale de la cabecera de la respuesta.
+      body.correlation_id ?? response.headers.get(CORRELATION_HEADER),
     );
   }
 
