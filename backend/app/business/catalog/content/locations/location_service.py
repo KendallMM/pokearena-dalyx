@@ -53,6 +53,7 @@ class LocationService:
             clock=clock,
             spec=LOCATION_IMAGE_SPEC,
             policy=thumbnail_policy,
+            kind="location",
         )
 
     def match_versions(self, tx: Transaction) -> list[dict]:
@@ -89,7 +90,7 @@ class LocationService:
             "location", command.image_data, image_info
         )
         try:
-            return self._locations.add(
+            stored = self._locations.add(
                 NewLocation(
                     name=command.name.strip(),
                     description=command.description.strip(),
@@ -108,14 +109,43 @@ class LocationService:
             self._discard_image(image_id)
             raise
 
+        logger.info(
+            "Ubicación %s creada; pendiente de miniatura",
+            stored.id,
+            extra={
+                "context": {
+                    "event": "location_created",
+                    "location_id": stored.id,
+                    "effect_type": command.effect_type or None,
+                    "image_id": image_id,
+                }
+            },
+        )
+        return stored
+
     def _discard_image(self, image_id: str) -> None:
         """Si no se pudo guardar la ubicación, intenta no dejar la imagen huérfana."""
         try:
             self._image_store.delete(image_id)
         except Exception:
+            # La imagen queda huérfana: no hay otro registro de que exista.
             logger.error(
-                "No se pudo borrar la imagen huérfana %s", image_id, exc_info=True
+                "No se pudo borrar la imagen huérfana %s",
+                image_id,
+                exc_info=True,
+                extra={
+                    "context": {
+                        "event": "orphan_image_cleanup_failed",
+                        "image_id": image_id,
+                    }
+                },
             )
+            return
+        logger.info(
+            "Se descartó la imagen %s porque no se guardó la ubicación",
+            image_id,
+            extra={"context": {"event": "image_compensated", "image_id": image_id}},
+        )
 
     def process_pending_thumbnails(self) -> ThumbnailRun:
         """Genera la versión pequeña de las ubicaciones pendientes (ADR-002)."""

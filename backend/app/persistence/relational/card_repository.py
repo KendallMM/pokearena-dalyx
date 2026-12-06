@@ -1,9 +1,12 @@
 """Repositorio de cartas sobre MySQL."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 from sqlalchemy import or_, select, update
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.business.catalog.content.cards.card_code import build_card_code
@@ -80,9 +83,10 @@ class SqlCardRepository:
         """Guarda la carta. Si MySQL no responde, responde 503 sin guardar nada."""
         try:
             return self._insert(card)
-        except DBAPIError as exc:
-            # Errores de la conexión o del motor de MySQL. Los errores del dominio
-            # (por ejemplo, el límite de 999 códigos) se propagan sin cambio.
+        except (DBAPIError, PoolTimeoutError) as exc:
+            # Errores de MySQL: conexión, motor o pool sin conexiones libres. Los
+            # errores del dominio (por ejemplo, el límite de 999 códigos) se
+            # propagan sin cambio.
             raise ServiceUnavailableError(
                 "No se pudo guardar la carta. Reintenta."
             ) from exc
@@ -143,14 +147,19 @@ class SqlCardRepository:
             CardRow.thumbnail_claimed_until <= now_utc,
         )
         claimed: list[PendingCard] = []
-        with self._session_factory.begin() as session:
+        with self._tracking_session() as session:
             candidates = session.execute(
-                select(CardRow.id, CardRow.code, CardRow.image_id)
+                select(
+                    CardRow.id,
+                    CardRow.code,
+                    CardRow.image_id,
+                    CardRow.thumbnail_attempts,
+                )
                 .where(CardRow.status == CardStatus.PENDING_THUMBNAIL.value, free)
                 .order_by(CardRow.id)
                 .limit(limit)
             ).all()
-            for card_id, code, image_id in candidates:
+            for card_id, code, image_id, attempts in candidates:
                 result = session.execute(
                     update(CardRow)
                     .where(
@@ -162,12 +171,14 @@ class SqlCardRepository:
                 )
                 if result.rowcount == 1:
                     claimed.append(
-                        PendingCard(id=card_id, code=code, image_id=image_id)
+                        PendingCard(
+                            id=card_id, code=code, image_id=image_id, attempts=attempts
+                        )
                     )
         return claimed
 
     def mark_available(self, card_id: int) -> None:
-        with self._session_factory.begin() as session:
+        with self._tracking_session() as session:
             session.execute(
                 update(CardRow)
                 .where(
@@ -184,7 +195,7 @@ class SqlCardRepository:
     def register_thumbnail_failure(
         self, card_id: int, error: str, retry_at: datetime
     ) -> None:
-        with self._session_factory.begin() as session:
+        with self._tracking_session() as session:
             session.execute(
                 update(CardRow)
                 .where(CardRow.id == card_id)
@@ -194,3 +205,14 @@ class SqlCardRepository:
                     thumbnail_claimed_until=naive_utc(retry_at),
                 )
             )
+
+    @contextmanager
+    def _tracking_session(self) -> Iterator[Session]:
+        """Transacción del seguimiento de miniaturas; si MySQL falla, 503 del dominio."""
+        try:
+            with self._session_factory.begin() as session:
+                yield session
+        except SQLAlchemyError as exc:
+            raise ServiceUnavailableError(
+                "No se pudo actualizar el seguimiento de miniaturas."
+            ) from exc

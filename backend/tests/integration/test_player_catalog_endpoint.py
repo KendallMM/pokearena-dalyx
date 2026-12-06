@@ -31,6 +31,7 @@ from app.persistence.relational.models import (
 )
 from app.persistence.relational.reference_repository import SqlReferenceRepository
 from tests.builders import real_search_service
+from tests.conftest import assert_error_response
 from tests.fakes import InMemoryIdempotencyStore
 from tests.unit.image_helpers import make_image
 
@@ -293,3 +294,43 @@ def test_player_can_load_the_filter_values(catalog: Catalog, player_token: str) 
     assert list(body) == ["card_types"]
     assert [t["code"] for t in body["card_types"]][:2] == ["FUE", "AGU"]
     assert response.headers["etag"]
+
+
+# --- Errores y logs de 3.1.2 Explorar el catálogo -----------------------------------
+
+
+def test_browsing_is_logged_by_the_access_line_with_the_player(
+    catalog: Catalog, make_token, logs
+) -> None:
+    response = catalog.client.get(
+        "/v1/cartas",
+        params={"owned_only": "true"},
+        headers={
+            "Authorization": f"Bearer {make_token(role='player', sub='player-7')}",
+            "X-Correlation-ID": "cat-1",
+        },
+    )
+    assert response.status_code == 200
+    (access,) = logs.by_event("http_request_completed")
+    assert access["context"]["path"] == "/v1/cartas"
+    assert access["context"]["user_id"] == "player-7"
+    assert access["correlation_id"] == "cat-1"
+    assert "owned_only" not in logs.text
+
+
+def test_unknown_type_is_400_with_error_response_and_no_warning(
+    catalog: Catalog, player_token: str, logs
+) -> None:
+    response = catalog.get(player_token, card_type="DRA")
+    body = assert_error_response(response, 400, "validation_failed")
+    assert body["field"] == "card_type"
+    assert "FUE, AGU" in body["message"]
+    assert logs.at_least("WARNING") == []
+
+
+def test_unknown_image_is_404_with_error_response(
+    catalog: Catalog, player_token: str, logs
+) -> None:
+    response = catalog.get(player_token, path="/v1/cartas/PKA-FUE-999/imagen")
+    assert_error_response(response, 404, "not_found")
+    assert logs.at_least("WARNING") == []

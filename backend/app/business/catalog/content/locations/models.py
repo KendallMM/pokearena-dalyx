@@ -62,6 +62,8 @@ class PendingLocation:
 
     id: int
     image_id: str
+    # Intentos fallidos registrados antes de esta reserva.
+    attempts: int = 0
 
     @property
     def label(self) -> str:

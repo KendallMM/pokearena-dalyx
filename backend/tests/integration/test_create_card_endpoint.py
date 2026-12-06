@@ -1,5 +1,10 @@
 """POST /admin/cartas con la lógica real y dobles en la persistencia."""
 
+from redis.exceptions import ConnectionError as RedisConnectionError
+from sqlalchemy.exc import OperationalError
+
+from app.business.shared.errors import ServiceUnavailableError
+from tests.conftest import assert_error_response
 from tests.unit.image_helpers import make_image
 
 FORM = {
@@ -152,3 +157,111 @@ def test_failed_request_can_be_retried_with_the_same_operation_id(
 def test_openapi_documents_the_endpoint(client) -> None:
     operation = client.app.openapi()["paths"]["/admin/cartas"]["post"]
     assert {"202", "400", "401", "403", "409"} <= set(operation["responses"])
+
+
+# --- Errores y logs de 2.1.1 Crear carta --------------------------------------------
+
+
+OPERATION_KEY = "op-secreta-2-1-1"
+
+
+def _mysql_down() -> ServiceUnavailableError:
+    error = ServiceUnavailableError("No se pudo guardar la carta. Reintenta.")
+    error.__cause__ = OperationalError(
+        "INSERT INTO cards (name) VALUES (%s)", ("Charmander",), Exception("caída")
+    )
+    return error
+
+
+def test_created_card_logs_card_created_with_the_request_correlation(
+    client, make_token, logs
+) -> None:
+    response = _post(
+        client,
+        make_token(sub="admin-1"),
+        key=OPERATION_KEY,
+        **{"X-Correlation-ID": "c-1"},
+    )
+    assert response.status_code == 202
+    created = logs.one("card_created")
+    assert created["level"] == "INFO"
+    assert created["correlation_id"] == "c-1"
+    assert created["context"]["card_code"] == "PKA-FUE-001"
+    access = logs.one("http_request_completed")["context"]
+    assert (access["path"], access["status_code"], access["user_id"]) == (
+        "/admin/cartas",
+        202,
+        "admin-1",
+    )
+    logs.assert_hidden(OPERATION_KEY)
+
+
+def test_replayed_operation_logs_idempotent_replay_without_the_key(
+    client, make_token, logs
+) -> None:
+    token = make_token()
+    _post(client, token, key=OPERATION_KEY)
+    replay = _post(client, token, key=OPERATION_KEY)
+    assert replay.headers["Idempotent-Replayed"] == "true"
+    entry = logs.one("idempotent_replay")
+    assert entry["level"] == "INFO"
+    assert entry["context"]["status_code"] == 202
+    assert len(logs.by_event("card_created")) == 1
+    logs.assert_hidden(OPERATION_KEY, token)
+
+
+def test_invalid_card_is_400_and_only_the_access_line_is_logged(
+    client, make_token, logs
+) -> None:
+    response = _post(client, make_token(), form={**FORM, "cost": "11"})
+    body = assert_error_response(response, 400, "validation_failed")
+    assert body["field"] == "cost"
+    assert logs.at_least("WARNING") == []
+    assert logs.by_event("card_created") == []
+    assert logs.one("http_request_completed")["context"]["status_code"] == 400
+
+
+def test_mysql_down_compensates_the_image_and_logs_the_cause(
+    client, make_token, card_repository, image_store, logs
+) -> None:
+    card_repository.fail_with = _mysql_down()
+    response = _post(client, make_token(), **{"X-Correlation-ID": "c-503"})
+    assert_error_response(response, 503, "service_unavailable")
+    assert image_store.deleted == ["img-1"]
+    compensated = logs.one("image_compensated")
+    assert compensated["level"] == "INFO"
+    assert compensated["correlation_id"] == "c-503"
+    warning = logs.one("dependency_unavailable")
+    assert warning["context"]["dependency"] == "mysql"
+    assert warning["context"]["cause_type"] == "OperationalError"
+    assert logs.at_least("ERROR") == []
+    logs.assert_hidden("INSERT INTO cards")
+
+
+def test_failed_compensation_is_an_error_with_the_orphan_image(
+    client, make_token, card_repository, image_store, logs
+) -> None:
+    card_repository.fail_with = _mysql_down()
+    image_store.fail_delete = True
+    response = _post(client, make_token(), **{"X-Correlation-ID": "c-orphan"})
+    assert_error_response(response, 503, "service_unavailable")
+    (error,) = logs.at_least("ERROR")
+    assert error["context"]["event"] == "orphan_image_cleanup_failed"
+    assert error["context"]["image_id"] == "img-1"
+    assert error["correlation_id"] == "c-orphan"
+    assert error["exception"]["type"] == "RuntimeError"
+
+
+def test_redis_down_after_creating_the_card_warns_about_the_stored_response(
+    client, make_token, store, logs, monkeypatch
+) -> None:
+    def fail(*args, **kwargs):
+        raise ServiceUnavailableError("No se pudo guardar.") from RedisConnectionError()
+
+    monkeypatch.setattr(store, "save", fail)
+    response = _post(client, make_token(), key=OPERATION_KEY)
+    assert_error_response(response, 503, "service_unavailable")
+    assert logs.one("card_created")["level"] == "INFO"
+    assert logs.one("idempotency_store_failed_after_commit")["level"] == "WARNING"
+    assert logs.one("dependency_unavailable")["context"]["dependency"] == "redis"
+    logs.assert_hidden(OPERATION_KEY)
