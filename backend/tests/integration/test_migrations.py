@@ -1,9 +1,14 @@
 """Migraciones: suben, bajan y dejan los datos iniciales."""
 
+import json
+import os
+import subprocess
+import sys
+
 from alembic import command
 from sqlalchemy import create_engine, inspect
 
-from tests.integration.conftest import alembic_config
+from tests.integration.conftest import BACKEND_DIR, alembic_config
 
 
 def test_upgrade_creates_tables_and_downgrade_removes_them(database_url) -> None:
@@ -115,3 +120,82 @@ def test_cube_history_backfills_previous_initial_deliveries(database_url) -> Non
     assert (
         "cube_movements" not in inspect(create_engine(database_url)).get_table_names()
     )
+
+
+# --- Logs de las migraciones al arrancar el contenedor -----------------------------
+
+LOG_FIELDS = {
+    "timestamp",
+    "level",
+    "logger",
+    "correlation_id",
+    "message",
+    "exception",
+    "context",
+}
+
+
+def _run_alembic(tmp_path, database_url, *args):
+    """Ejecuta Alembic como lo hace el contenedor (CLI) y lee sus logs de la salida
+    estándar."""
+    env = {
+        **os.environ,
+        "MYSQL_URL": database_url,
+        "MONGO_URL": "mongodb://no-se-usa:27017",
+        "REDIS_URL": "redis://no-se-usa:6379/0",
+        "JWT_SECRET": "x" * 32,
+        "ENVIRONMENT": "development",
+        "LOG_LEVEL": "",
+    }
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "alembic",
+            "-c",
+            str(BACKEND_DIR / "alembic.ini"),
+            *args,
+        ],
+        cwd=BACKEND_DIR,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    # Toda la salida es JSON, salvo la línea "FAILED: ..." que la propia línea de
+    # comandos de Alembic imprime cuando una migración falla.
+    output = [line for line in result.stdout.splitlines() if line.strip()]
+    plain = [line for line in output if not line.startswith("{")]
+    assert all(line.startswith("FAILED: ") for line in plain), plain
+    lines = [json.loads(line) for line in output if line.startswith("{")]
+    return result, lines
+
+
+def test_cli_migrations_write_json_logs_with_timestamp_to_stdout(
+    tmp_path, database_url
+) -> None:
+    result, lines = _run_alembic(tmp_path, database_url, "upgrade", "head")
+    assert result.returncode == 0, result.stderr
+    assert lines, "Las migraciones no escribieron logs"
+    assert all(set(entry) == LOG_FIELDS for entry in lines)
+    assert all(entry["timestamp"].endswith("Z") for entry in lines)
+    assert any(entry["logger"].startswith("alembic") for entry in lines)
+
+
+def test_unknown_revision_is_logged_once_by_alembic(tmp_path, database_url) -> None:
+    result, lines = _run_alembic(tmp_path, database_url, "upgrade", "no-existe")
+    assert result.returncode != 0
+    (error,) = [entry for entry in lines if entry["level"] == "ERROR"]
+    assert error["logger"] == "alembic.util.messaging"
+    assert error["timestamp"].endswith("Z")
+
+
+def test_unreachable_database_logs_migration_failed_once(tmp_path) -> None:
+    missing = tmp_path / "no-existe" / "db.sqlite"
+    result, lines = _run_alembic(tmp_path, f"sqlite:///{missing}", "upgrade", "head")
+    assert result.returncode != 0
+    (error,) = [entry for entry in lines if entry["level"] == "ERROR"]
+    assert error["logger"] == "app.migrations"
+    assert error["context"]["event"] == "migration_failed"
+    assert error["exception"]["type"] == "OperationalError"
+    assert error["timestamp"].endswith("Z")

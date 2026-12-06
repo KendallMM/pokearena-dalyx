@@ -93,7 +93,9 @@ class TokenValidator:
             if not isinstance(claims["sub"], str) or not claims["sub"]:
                 raise jwt.InvalidTokenError()
         except (jwt.PyJWTError, ValueError) as exc:
-            raise NotAuthenticatedError("La sesión no es válida o ya venció.") from exc
+            raise NotAuthenticatedError(
+                "La sesión no es válida o ya venció.", reason="invalid_token"
+            ) from exc
         return Actor(user_id=str(claims["sub"]), role=role)
 
 
@@ -103,13 +105,20 @@ def get_token_validator(request: Request) -> TokenValidator:
 
 
 def get_current_actor(
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     validator: TokenValidator = Depends(get_token_validator),
 ) -> Actor:
     """Identifica al usuario. Sin credenciales o con token inválido: 401."""
     if credentials is None:
-        raise NotAuthenticatedError("Debe iniciar sesión para realizar esta operación.")
-    return validator.validate(credentials.credentials)
+        raise NotAuthenticatedError(
+            "Debe iniciar sesión para realizar esta operación.",
+            reason="missing_credentials",
+        )
+    actor = validator.validate(credentials.credentials)
+    # La línea de acceso de la solicitud registra el UUID del usuario.
+    request.state.user_id = actor.user_id
+    return actor
 
 
 def require_content_admin(actor: Actor = Depends(get_current_actor)) -> Actor:

@@ -5,6 +5,8 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from app.api.gateway.errors import INTERNAL_ERROR_RESPONSE, UNAVAILABLE_RESPONSE
+
 from app.api.gateway.install import install_gateway
 from app.api.routers import player_matches
 from app.api.routers.admin import card_search, cards, locations, references
@@ -17,7 +19,8 @@ from app.observability.logging import configure_logging
 def create_app(container: Container | None = None) -> FastAPI:
     """Crea la aplicación. En pruebas se puede pasar un contenedor propio."""
     container = container or build_container(get_settings())
-    configure_logging(container.settings.log_level)
+    settings = container.settings
+    configure_logging(settings.log_level, environment=settings.environment)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -35,7 +38,12 @@ def create_app(container: Container | None = None) -> FastAPI:
             for scheduler in reversed(schedulers):
                 scheduler.stop()
 
-    app = FastAPI(title="PokeArena API", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(
+        title="PokeArena API",
+        version="0.1.0",
+        lifespan=lifespan,
+        responses=INTERNAL_ERROR_RESPONSE,
+    )
     app.state.settings = container.settings
     app.state.token_validator = container.token_validator
     app.state.idempotency_store = container.idempotency_store
@@ -54,15 +62,18 @@ def create_app(container: Container | None = None) -> FastAPI:
     app.state.match_service = container.match_service
     app.state.search_limiter = container.search_limiter
     install_gateway(app)
-    app.include_router(references.router)
-    app.include_router(cards.router)
-    app.include_router(card_search.router)
-    app.include_router(locations.router)
-    app.include_router(player.router)
-    app.include_router(player_catalog.router)
-    app.include_router(player_decks.router)
-    app.include_router(player_searches.router)
-    app.include_router(player_matches.router)
+    for routes in (
+        references,
+        cards,
+        card_search,
+        locations,
+        player,
+        player_catalog,
+        player_decks,
+        player_searches,
+        player_matches,
+    ):
+        app.include_router(routes.router, responses=UNAVAILABLE_RESPONSE)
 
     @app.get("/health", tags=["Operación"], summary="Estado del servicio")
     def health() -> dict[str, str]:
