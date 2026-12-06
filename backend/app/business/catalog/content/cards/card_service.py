@@ -49,6 +49,7 @@ class CardService:
             clock=clock,
             spec=CARD_IMAGE_SPEC,
             policy=thumbnail_policy,
+            kind="card",
         )
 
     def match_versions(self, tx: Transaction, ids: set[int]) -> list[dict]:
@@ -72,7 +73,7 @@ class CardService:
         )
         assert command.ability is not None  # ya validada por Referencias
         try:
-            return self._cards.add(
+            stored = self._cards.add(
                 NewCard(
                     name=command.name.strip(),
                     cost=command.cost,
@@ -91,14 +92,44 @@ class CardService:
             self._discard_image(image_id)
             raise
 
+        logger.info(
+            "Carta %s creada; pendiente de miniatura",
+            stored.code,
+            extra={
+                "context": {
+                    "event": "card_created",
+                    "card_code": stored.code,
+                    "card_type": command.card_type,
+                    "rarity": command.rarity,
+                    "image_id": image_id,
+                }
+            },
+        )
+        return stored
+
     def _discard_image(self, image_id: str) -> None:
         """Si no se pudo guardar la carta, intenta no dejar la imagen huérfana."""
         try:
             self._image_store.delete(image_id)
         except Exception:
+            # La imagen queda huérfana: no hay otro registro de que exista.
             logger.error(
-                "No se pudo borrar la imagen huérfana %s", image_id, exc_info=True
+                "No se pudo borrar la imagen huérfana %s",
+                image_id,
+                exc_info=True,
+                extra={
+                    "context": {
+                        "event": "orphan_image_cleanup_failed",
+                        "image_id": image_id,
+                    }
+                },
             )
+            return
+        logger.info(
+            "Se descartó la imagen %s porque no se guardó la carta",
+            image_id,
+            extra={"context": {"event": "image_compensated", "image_id": image_id}},
+        )
 
     def process_pending_thumbnails(self) -> ThumbnailRun:
         """Genera la versión pequeña de las cartas pendientes (ADR-002)."""

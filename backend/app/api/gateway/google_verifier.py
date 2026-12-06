@@ -118,7 +118,8 @@ class GoogleTokenVerifier:
         except (jwt.PyJWTError, ValueError, TypeError) as exc:
             # Alt, mensajes 18–21: identidad inválida produce 401, sin crear cuenta.
             raise NotAuthenticatedError(
-                "La identidad de Google no es válida o ya venció. Inicia sesión de nuevo."
+                "La identidad de Google no es válida o ya venció. Inicia sesión de nuevo.",
+                reason="invalid_identity",
             ) from exc
         # Mensaje 22: solo los datos ya verificados pasan al Servicio de Sesiones.
         return ExternalIdentity(

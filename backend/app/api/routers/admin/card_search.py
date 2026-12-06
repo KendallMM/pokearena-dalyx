@@ -5,7 +5,11 @@ from dataclasses import asdict
 from fastapi import APIRouter, Depends, Query, Request, Response
 
 from app.api.gateway.authentication import require_content_admin
-from app.api.gateway.errors import AUTH_ERROR_RESPONSES, NOT_FOUND_RESPONSE
+from app.api.gateway.errors import (
+    AUTH_ERROR_RESPONSES,
+    NOT_FOUND_RESPONSE,
+    ErrorResponse,
+)
 from app.api.schemas.card_search import CardResultOut, CardSearchResponse
 from app.api.schemas.references import AbilityOut, CardTypeOut, RarityOut
 from app.business.catalog.search.card_search_service import CardSearchService
@@ -47,7 +51,10 @@ def _to_result(card: CardSummary) -> CardResultOut:
         "se ordenan por antigüedad y se piden por páginas: usa el next_cursor de cada "
         "respuesta como last_id de la siguiente hasta que sea nulo."
     ),
-    responses={**AUTH_ERROR_RESPONSES, 400: {"description": "Criterio inválido."}},
+    responses={
+        **AUTH_ERROR_RESPONSES,
+        400: {"model": ErrorResponse, "description": "Criterio inválido."},
+    },
 )
 def search_cards(
     code: str | None = Query(

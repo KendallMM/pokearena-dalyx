@@ -22,6 +22,7 @@ from app.persistence.integrations.system_clock import SystemClock
 from app.persistence.relational.card_repository import SqlCardRepository
 from app.persistence.relational.card_search_repository import SqlCardSearchRepository
 from app.persistence.relational.collection_repository import SqlCollectionRepository
+from app.persistence.relational.database import build_session_factory
 from app.persistence.relational.deck_repository import SqlDeckRepository
 from app.persistence.relational.location_repository import SqlLocationRepository
 from app.persistence.relational.models import (
@@ -34,7 +35,9 @@ from app.persistence.relational.models import (
 )
 from app.persistence.relational.reference_repository import SqlReferenceRepository
 from tests.builders import real_initial_collection_service, real_search_service
+from tests.conftest import assert_error_response
 from tests.fakes import InMemoryIdempotencyStore
+from tests.integration.test_matchmaking import container_for
 
 PLAYER = "user-1"
 RIVAL = "user-2"
@@ -289,3 +292,69 @@ def test_initial_collection_allows_a_valid_deck(
     response = post(api, auth, "Inicial", owned[:12], player=newcomer)
     assert response.status_code == 201, response.text
     assert len(api.get("/v1/mazos", headers=auth(newcomer)).json()["items"]) == 1
+
+
+# --- Errores y logs de 3.1.3 Crear Deck ---------------------------------------------
+
+
+def test_created_deck_logs_deck_created_with_the_player(api, auth, codes, logs) -> None:
+    response = api.post(
+        "/v1/mazos",
+        json={"name": "Fuego", "cards": codes[:12]},
+        headers={**auth(key="op-deck-secreta"), "X-Correlation-ID": "deck-1"},
+    )
+    assert response.status_code == 201, response.text
+    created = logs.one("deck_created")
+    assert created["level"] == "INFO"
+    assert created["correlation_id"] == "deck-1"
+    assert created["context"] == {
+        "event": "deck_created",
+        "user_id": PLAYER,
+        "deck_id": response.json()["id"],
+        "host": created["context"]["host"],
+        "service": "pokearena-api",
+        "environment": "development",
+    }
+    logs.assert_hidden("op-deck-secreta", "ash@x.test", "Fuego")
+
+
+def test_unowned_card_is_400_with_error_response_and_no_warning(
+    api, auth, codes, logs
+) -> None:
+    response = post(api, auth, "Deck", codes[:11] + [codes[13]])
+    body = assert_error_response(response, 400, "validation_failed")
+    assert body["field"] == "cards"
+    assert codes[13] in body["message"]
+    assert logs.by_event("deck_created") == []
+    assert logs.at_least("WARNING") == []
+    access = logs.one("http_request_completed")["context"]
+    assert (access["status_code"], access["user_id"]) == (400, PLAYER)
+
+
+def test_repeated_name_is_409_logged_only_by_the_access_line(
+    api, auth, codes, logs
+) -> None:
+    post(api, auth, "Fuego", codes[:12])
+    response = post(api, auth, "fuego", codes[1:13], key="op-2")
+    assert_error_response(response, 409, "conflict")
+    assert len(logs.by_event("deck_created")) == 1
+    assert logs.at_least("WARNING") == []
+
+
+def test_mysql_down_creating_a_deck_is_503_with_a_warning(
+    settings, make_token, logs
+) -> None:
+    down = build_session_factory("sqlite:////ruta/que/no/existe/pokearena.db")
+    api = TestClient(create_app(container_for(settings, down)))
+    response = api.post(
+        "/v1/mazos",
+        json={"name": "Fuego", "cards": [f"TST-{i:03}" for i in range(1, 13)]},
+        headers={
+            "Authorization": f"Bearer {make_token(role='player', sub=PLAYER)}",
+            "Idempotency-Key": "op-1",
+        },
+    )
+    assert_error_response(response, 503, "service_unavailable")
+    warning = logs.one("dependency_unavailable")
+    assert warning["context"]["dependency"] == "mysql"
+    assert logs.at_least("ERROR") == []

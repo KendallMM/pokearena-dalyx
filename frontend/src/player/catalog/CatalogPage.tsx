@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 
-import { ApiError } from "../../api/errors";
+import { ApiError, failureMessage } from "../../api/errors";
 import { COST_RANGE } from "../../admin/cards/cardRules";
 import { Alert, Button, SelectField, Spinner, TextField } from "../../ui";
 import { CatalogCardItem } from "./CatalogCardItem";
@@ -34,7 +34,7 @@ function describeError(error: unknown): {
       return field ? { field, message: error.message } : { message: error.message };
     }
   }
-  return { message: RETRY_MESSAGE };
+  return { message: failureMessage(error, RETRY_MESSAGE) };
 }
 
 /* Pantalla Catálogo: explorar todas las cartas y ver cuáles posee el jugador. */

@@ -9,11 +9,15 @@ from app.business.catalog.ports import ImageStore
 from app.business.image_processing.image_processor import ImageProcessor
 from app.business.image_processing.models import ImageSpec
 from app.business.shared.ports import Clock
+from app.observability.logging import error_context
 
 # Largo máximo del último error guardado (tamaño de la columna en MySQL).
 MAX_ERROR_LENGTH = 500
 # Cada falla de miniatura suma uno al contador de intentos.
 ONE_ATTEMPT = 1
+# Desde este intento, la falla se registra como ERROR. Los reintentos siguen sin
+# límite.
+ERROR_ATTEMPT_THRESHOLD = 5
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +47,11 @@ class PendingThumbnail(Protocol):
 
     @property
     def image_id(self) -> str: ...
+
+    @property
+    def attempts(self) -> int:
+        """Intentos fallidos registrados antes de esta reserva."""
+        ...
 
     @property
     def label(self) -> str:
@@ -86,6 +95,7 @@ class ThumbnailGenerator:
         clock: Clock,
         spec: ImageSpec,
         policy: ThumbnailPolicy,
+        kind: str = "card",
     ) -> None:
         self._tracking = tracking
         self._image_processor = image_processor
@@ -93,6 +103,7 @@ class ThumbnailGenerator:
         self._clock = clock
         self._spec = spec
         self._policy = policy
+        self._kind = kind
 
     def run(self) -> ThumbnailRun:
         now = self._clock.now()
@@ -106,7 +117,7 @@ class ThumbnailGenerator:
                 processed += 1
             except Exception as error:
                 failed += 1
-                logger.error("Falló la miniatura de %s", item.label, exc_info=True)
+                self._log_failure(item, error)
                 self._register_failure(item, error, now)
         return ThumbnailRun(processed=processed, failed=failed)
 
@@ -117,16 +128,47 @@ class ThumbnailGenerator:
         # Solo ahora, con las dos versiones guardadas, queda disponible.
         self._tracking.mark_available(item.id)
 
+    def _log_failure(self, item: PendingThumbnail, error: Exception) -> None:
+        """WARNING en cada fallo; desde el quinto intento, ERROR, porque ya no
+        parece un problema pasajero. Los reintentos siguen sin límite."""
+        attempt = item.attempts + ONE_ATTEMPT
+        level = logging.ERROR if attempt >= ERROR_ATTEMPT_THRESHOLD else logging.WARNING
+        logger.log(
+            level,
+            "Falló la miniatura de %s; se reintentará",
+            item.label,
+            exc_info=error if level == logging.ERROR else None,
+            extra={
+                "context": {
+                    "event": "thumbnail_failed",
+                    "kind": self._kind,
+                    "item": item.label,
+                    "attempt": attempt,
+                    **error_context(error),
+                }
+            },
+        )
+
     def _register_failure(
         self, item: PendingThumbnail, error: Exception, now: datetime
     ) -> None:
         retry_at = now + timedelta(seconds=self._policy.retry_delay_seconds)
         try:
+            # Solo el tipo: el texto del error puede llevar detalles del motor.
             self._tracking.register_thumbnail_failure(
-                item.id, str(error)[:MAX_ERROR_LENGTH], retry_at
+                item.id, type(error).__name__[:MAX_ERROR_LENGTH], retry_at
             )
         except Exception:
             # Si tampoco se pudo registrar, la reserva vence sola y se reintenta.
             logger.error(
-                "No se pudo registrar el error de %s", item.label, exc_info=True
+                "No se pudo registrar el error de %s",
+                item.label,
+                exc_info=True,
+                extra={
+                    "context": {
+                        "event": "thumbnail_failure_not_recorded",
+                        "kind": self._kind,
+                        "item": item.label,
+                    }
+                },
             )

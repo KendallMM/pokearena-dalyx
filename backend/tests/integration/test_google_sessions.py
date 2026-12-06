@@ -38,6 +38,7 @@ from app.persistence.relational.models import (
 )
 from app.persistence.relational.player_repository import SqlPlayerRepository
 from tests.builders import real_initial_collection_service
+from tests.conftest import assert_error_response
 from tests.google_helpers import GoogleKeysResponse, google_token, public_jwk
 
 
@@ -528,3 +529,221 @@ def test_simultaneous_logins_create_exactly_one_account_and_delivery(
     assert_starter_collection(
         session_factory, responses[0].json()["player"]["id"], common_card_ids
     )
+
+
+# --- Errores y logs de 1.1.1 (sesión) y 3.1.1 (colección inicial) ------------------
+
+PERSONAL_DATA = {"email": "ash@example.test", "name": "Ash Ketchum", "sub": "g-ash-77"}
+
+
+class DownRedis:
+    """Cliente de Redis que no responde (RNF-PRU-05: sin Redis real)."""
+
+    def __getattr__(self, name: str):
+        def fail(*args: Any, **kwargs: Any) -> None:
+            from redis.exceptions import ConnectionError as RedisConnectionError
+
+            raise RedisConnectionError("redis://:clave-redis@redis:6379 no responde")
+
+        return fail
+
+
+def test_sign_in_logs_business_events_without_personal_data(
+    login_app: FastAPI, google_key: rsa.RSAPrivateKey, logs
+) -> None:
+    """Éxito de 1.1.1 y 3.1.1: eventos INFO con user_id y sin datos personales."""
+    with TestClient(login_app) as browser:
+        challenge = browser.get("/v1/sesiones/google/desafio").json()
+        token = google_token(google_key, challenge["nonce"], **PERSONAL_DATA)
+        response = browser.post(
+            "/v1/sesiones/google",
+            json={"credential": token},
+            headers={"X-Correlation-ID": "login-ok"},
+        )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    user_id = body["player"]["id"]
+    for event in ("player_created", "initial_collection_delivered", "player_signed_in"):
+        entry = logs.one(event)
+        assert entry["level"] == "INFO"
+        assert entry["correlation_id"] == "login-ok"
+        assert entry["context"]["user_id"] == user_id
+    assert logs.one("player_signed_in")["context"]["initial_collection"] == "delivered"
+    delivered = logs.one("initial_collection_delivered")["context"]
+    assert (delivered["cards"], delivered["cubes"]) == (
+        STARTER_CARD_COUNT,
+        STARTER_CUBES,
+    )
+    access = [
+        e
+        for e in logs.by_event("http_request_completed")
+        if e["context"]["path"] == "/v1/sesiones/google"
+    ]
+    assert access[0]["context"]["user_id"] == user_id
+    assert logs.at_least("WARNING") == []
+    logs.assert_hidden(
+        token,
+        challenge["nonce"],
+        body["access_token"],
+        *PERSONAL_DATA.values(),
+    )
+
+
+def test_rejected_identity_is_401_with_a_warning_reason_and_no_token(
+    login_app: FastAPI, google_key: rsa.RSAPrivateKey, logs
+) -> None:
+    """Fallo de 1.1.1: identidad inválida → 401 y WARNING con la categoría."""
+    with TestClient(login_app) as browser:
+        challenge = browser.get("/v1/sesiones/google/desafio").json()
+        token = google_token(google_key, "otro-nonce", **PERSONAL_DATA)
+        response = browser.post(
+            "/v1/sesiones/google",
+            json={"credential": token},
+            headers={"X-Correlation-ID": "login-bad"},
+        )
+    body = assert_error_response(response, 401, "not_authenticated")
+    assert body["correlation_id"] == "login-bad"
+    assert "Inicia sesión de nuevo" in body["message"]
+    warning = logs.one("authentication_rejected")
+    assert warning["level"] == "WARNING"
+    assert warning["correlation_id"] == "login-bad"
+    assert warning["context"]["reason"] == "invalid_identity"
+    assert logs.by_event("player_signed_in") == []
+    logs.assert_hidden(token, challenge["nonce"], *PERSONAL_DATA.values())
+
+
+@pytest.mark.parametrize(
+    "scenario, reason",
+    [
+        ("origin", "origin_mismatch"),
+        ("no_cookie", "missing_challenge"),
+        ("replay", "expired_challenge"),
+    ],
+)
+def test_rejected_challenge_logs_its_category(
+    login_app: FastAPI, google_key: rsa.RSAPrivateKey, logs, scenario, reason
+) -> None:
+    with TestClient(login_app) as browser:
+        challenge = browser.get("/v1/sesiones/google/desafio").json()
+        token = google_token(google_key, challenge["nonce"])
+        headers = {}
+        if scenario == "origin":
+            headers["Origin"] = "https://attacker.example"
+        elif scenario == "no_cookie":
+            browser.cookies.clear()
+        else:
+            cookie = browser.cookies.get(CHALLENGE_COOKIE)
+            assert browser.post(
+                "/v1/sesiones/google", json={"credential": token}
+            ).is_success
+            browser.cookies.set(CHALLENGE_COOKIE, cookie)
+        response = browser.post(
+            "/v1/sesiones/google", json={"credential": token}, headers=headers
+        )
+    assert_error_response(response, 401, "not_authenticated")
+    (warning,) = logs.by_event("authentication_rejected")
+    assert warning["context"]["reason"] == reason
+    logs.assert_hidden(challenge["nonce"], token)
+
+
+def test_google_outage_logs_a_dependency_warning(
+    login_app: FastAPI, google_key: rsa.RSAPrivateKey, google_transport: Mock, logs
+) -> None:
+    google_transport.side_effect = TimeoutError("provider timed out")
+    with TestClient(login_app) as browser:
+        challenge = browser.get("/v1/sesiones/google/desafio").json()
+        response = browser.post(
+            "/v1/sesiones/google",
+            json={"credential": google_token(google_key, challenge["nonce"])},
+            headers={"X-Correlation-ID": "google-down"},
+        )
+    assert_error_response(response, 503, "identity_provider_unavailable")
+    warning = logs.one("dependency_unavailable")
+    assert warning["level"] == "WARNING"
+    assert warning["correlation_id"] == "google-down"
+    assert warning["context"]["dependency"] == "google"
+    assert warning["context"]["cause_type"] == "TimeoutError"
+    assert logs.at_least("ERROR") == []
+
+
+def test_redis_down_for_the_challenge_is_503_with_a_redis_warning(
+    login_app: FastAPI, logs
+) -> None:
+    login_app.state.login_challenges = RedisLoginChallengeStore(DownRedis())
+    with TestClient(login_app) as browser:
+        response = browser.get(
+            "/v1/sesiones/google/desafio", headers={"X-Correlation-ID": "redis-down"}
+        )
+    body = assert_error_response(response, 503, "service_unavailable")
+    assert "redis" not in body["message"].lower()
+    warning = logs.one("dependency_unavailable")
+    assert warning["correlation_id"] == "redis-down"
+    assert warning["context"]["dependency"] == "redis"
+    assert warning["context"]["cause_type"] == "ConnectionError"
+    logs.assert_hidden("clave-redis")
+
+
+def test_unexpected_delivery_failure_keeps_the_login_and_logs_the_traceback(
+    login_app: FastAPI, google_key: rsa.RSAPrivateKey, logs
+) -> None:
+    """Una falla inesperada de la entrega no detiene el inicio de sesión."""
+    service = login_app.state.initial_collection_service
+    service._cards = Mock(available_ids=Mock(side_effect=KeyError("rareza")))
+    with TestClient(login_app) as browser:
+        response = sign_in(browser, google_key)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["initial_collection"]["status"] == "pending"
+    errors = logs.at_least("ERROR")
+    assert [e["context"]["event"] for e in errors] == ["initial_collection_failed"]
+    assert errors[0]["context"]["user_id"] == body["player"]["id"]
+    assert errors[0]["exception"]["type"] == "KeyError"
+    assert logs.one("player_signed_in")["context"]["initial_collection"] == "pending"
+
+
+def test_mysql_failure_in_delivery_logs_postponed_with_cause_and_without_sql(
+    login_app: FastAPI,
+    google_key: rsa.RSAPrivateKey,
+    session_factory: sessionmaker[Session],
+    logs,
+) -> None:
+    engine = session_factory.kw["bind"]
+
+    def fail_grant(connection, cursor, statement, parameters, context, executemany):
+        if statement.startswith("INSERT INTO cube_movements"):
+            from sqlalchemy.exc import OperationalError
+
+            raise OperationalError(statement, parameters, Exception("sin conexión"))
+
+    event.listen(engine, "before_cursor_execute", fail_grant)
+    try:
+        with TestClient(login_app) as browser:
+            response = sign_in(browser, google_key)
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_grant)
+    assert response.json()["initial_collection"]["status"] == "pending"
+    warning = logs.one("initial_collection_postponed")
+    assert warning["level"] == "WARNING"
+    assert warning["context"]["user_id"] == response.json()["player"]["id"]
+    assert warning["context"]["status"] == "pending"
+    assert warning["context"]["cause_type"] == "OperationalError"
+    assert logs.at_least("ERROR") == []
+    logs.assert_hidden("INSERT INTO cube_movements")
+
+
+def test_not_enough_commons_logs_postponed_unavailable(
+    login_app: FastAPI,
+    google_key: rsa.RSAPrivateKey,
+    session_factory: sessionmaker[Session],
+    common_card_ids: list[int],
+    logs,
+) -> None:
+    for card_id in common_card_ids[:6]:
+        set_status(session_factory, card_id, "pending_thumbnail")
+    with TestClient(login_app) as browser:
+        assert sign_in(browser, google_key).json()["initial_collection"]["status"] == (
+            "unavailable"
+        )
+    warning = logs.one("initial_collection_postponed")
+    assert warning["context"]["status"] == "unavailable"
+    assert "cause_type" not in warning["context"]

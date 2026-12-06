@@ -191,3 +191,84 @@ def test_login_always_tries_and_scheduler_respects_the_wait() -> None:
 def test_delivered_message_mentions_the_rewards() -> None:
     message = DeliveryResult.of(DeliveryStatus.DELIVERED).message
     assert str(STARTER_CARD_COUNT) in message and "1,000" in message
+
+
+# --- Diagnóstico de la entrega ------------------------------------------
+
+
+class UnexpectedWorld(World):
+    """La transacción falla con un error que no es de una dependencia."""
+
+    def __init__(self, failing_player: str) -> None:
+        super().__init__()
+        self.failing_player = failing_player
+        self.delivered: list[str] = []
+
+    def claim_initial_delivery(self, transaction, player_id, now, cubes, only_if_due):
+        if player_id == self.failing_player:
+            raise TypeError("dato inesperado")
+        return super().claim_initial_delivery(
+            transaction, player_id, now, cubes, only_if_due
+        )
+
+    def credit(self, transaction, player_id, amount, reason, reference) -> int:
+        self.delivered.append(player_id)
+        return super().credit(transaction, player_id, amount, reason, reference)
+
+
+def test_unexpected_failure_is_pending_and_logged_with_traceback(logs) -> None:
+    world = UnexpectedWorld("p0")
+    result = service_for(world).deliver("p0")
+    assert result.status is DeliveryStatus.PENDING
+    assert world.steps[-1] == "postpone"
+    failure = logs.one("initial_collection_failed")
+    assert failure["level"] == "ERROR"
+    assert failure["context"]["user_id"] == "p0"
+    assert failure["exception"]["type"] == "TypeError"
+
+
+def test_scheduler_batch_continues_after_an_unexpected_failure(logs) -> None:
+    world = UnexpectedWorld("p1")
+    service_for(world).run()
+    assert world.delivered == ["p2"]
+    assert logs.one("initial_collection_failed")["context"]["user_id"] == "p1"
+    assert logs.one("initial_collection_delivered")["context"]["user_id"] == "p2"
+
+
+def test_dependency_failure_is_a_warning_with_user_and_cause(logs) -> None:
+    world = World()
+    world.fail_on = "cubes"
+    service_for(world).deliver("p0")
+    warning = logs.one("initial_collection_postponed")
+    assert warning["level"] == "WARNING"
+    assert warning["context"]["user_id"] == "p0"
+    assert warning["context"]["status"] == "pending"
+    assert warning["context"]["error_type"] == "ServiceUnavailableError"
+    assert warning["exception"] is None
+    assert logs.at_least("ERROR") == []
+
+
+def test_failed_postpone_is_a_warning_with_the_player(logs) -> None:
+    class PostponeDown(World):
+        def postpone_initial_delivery(self, player_id, until) -> None:
+            raise ServiceUnavailableError("MySQL no responde")
+
+    world = PostponeDown(commons=STARTER_CARD_COUNT - 1)
+    assert service_for(world).deliver("p0").status is DeliveryStatus.UNAVAILABLE
+    warning = logs.one("initial_collection_postpone_failed")
+    assert warning["context"]["user_id"] == "p0"
+
+
+def test_unexpected_postpone_failure_preserves_delivery_result(
+    logs, monkeypatch
+) -> None:
+    world = World(commons=STARTER_CARD_COUNT - 1)
+
+    def fail_to_postpone(player_id, until):
+        raise TypeError("dato inesperado")
+
+    monkeypatch.setattr(world, "postpone_initial_delivery", fail_to_postpone)
+    assert service_for(world).deliver("p0").status is DeliveryStatus.UNAVAILABLE
+    failure = logs.one("initial_collection_postpone_failed")
+    assert failure["level"] == "ERROR"
+    assert failure["exception"]["type"] == "TypeError"

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Link, useLocation, useParams } from "react-router-dom";
 
 import { useApi } from "../api/ApiContext";
-import { ApiError } from "../api/errors";
+import { ApiError, withReference } from "../api/errors";
 import type { InitialMatch } from "../api/matches";
 import { Alert, Spinner } from "../ui";
 import { MatchPage } from "./MatchPage";
@@ -73,7 +73,7 @@ export function AssignedMatchPage() {
             id: matchId,
             message:
               cause instanceof ApiError
-                ? cause.message
+                ? withReference(cause.message, cause)
                 : "No se pudo consultar la partida.",
           });
       },

@@ -134,4 +134,26 @@ describe("CatalogPage", () => {
     setup(services);
     expect(await screen.findByText(PLAYERS_ONLY_MESSAGE)).toBeInTheDocument();
   });
+
+  it("says the service is unavailable on 503 and shows the reference", async () => {
+    const services = fakeServices();
+    services.playerCatalog.search.mockRejectedValue(
+      new ApiError(503, "service_unavailable", "x", null, "ref-cat-1"),
+    );
+    setup(services);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("El servicio no está disponible por el momento.");
+    expect(alert).toHaveTextContent("Referencia: ref-cat-1");
+  });
+
+  it("explains a network failure without a reference", async () => {
+    const services = fakeServices();
+    services.playerCatalog.search.mockRejectedValue(
+      new ApiError(0, "network_error", "x", null, "sent-1"),
+    );
+    setup(services);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Sin conexión con el servidor.");
+    expect(alert).not.toHaveTextContent("Referencia");
+  });
 });

@@ -4,6 +4,7 @@ from io import BytesIO
 
 from PIL import Image
 
+from app.business.automatic_tasks.thumbnail_job import ThumbnailJob
 from app.business.catalog.content.cards.models import (
     CardStatus,
     CreateCard,
@@ -60,7 +61,8 @@ def test_card_is_not_available_when_the_thumbnail_cannot_be_read(
     assert (result.processed, result.failed) == (0, 1)
     assert row["status"] is CardStatus.PENDING_THUMBNAIL
     assert row["attempts"] == 1
-    assert "MongoDB no responde" in row["last_error"]
+    # Solo el tipo, nunca el texto del error.
+    assert row["last_error"] == "RuntimeError"
 
 
 def test_card_is_not_available_if_saving_the_thumbnail_fails(
@@ -170,3 +172,68 @@ def test_batch_size_limits_each_run(
     assert limited.process_pending_thumbnails().processed == 2
     assert limited.process_pending_thumbnails().processed == 1
     assert limited.process_pending_thumbnails().processed == 0
+
+
+# --- Niveles y umbral de las miniaturas ---------------------------------
+
+
+def test_failure_is_warning_until_the_fifth_attempt_then_error(
+    card_service, card_repository, image_store, clock, logs
+) -> None:
+    _create(card_service)
+    image_store.fail_read = True
+    for _ in range(6):
+        card_service.process_pending_thumbnails()
+        clock.advance(61)
+    failures = logs.by_event("thumbnail_failed")
+    assert [f["context"]["attempt"] for f in failures] == [1, 2, 3, 4, 5, 6]
+    assert [f["level"] for f in failures] == ["WARNING"] * 4 + ["ERROR"] * 2
+    first = failures[0]
+    assert first["context"]["kind"] == "card"
+    assert first["context"]["item"] == "PKA-FUE-001"
+    assert first["context"]["error_type"] == "RuntimeError"
+    assert all(failure["exception"] is None for failure in failures[:4])
+    assert all(
+        failure["exception"]["type"] == "RuntimeError" for failure in failures[4:]
+    )
+    assert card_repository.rows[1]["attempts"] == 6  # los reintentos no se detienen
+    assert card_repository.rows[1]["last_error"] == "RuntimeError"
+
+
+def test_corrupt_original_is_logged_as_an_image_processing_failure(
+    card_service, image_store, logs
+) -> None:
+    _create(card_service)
+    image_store.saved["img-1"] = b"corrupta"
+    card_service.process_pending_thumbnails()
+    failure = logs.one("thumbnail_failed")
+    assert failure["level"] == "WARNING"
+    assert failure["context"]["error_type"] == "ValidationFailedError"
+
+
+def test_failure_to_record_the_error_is_logged_once_as_error(
+    card_service, card_repository, image_store, logs, monkeypatch
+) -> None:
+    _create(card_service)
+    image_store.fail_read = True
+
+    def down(*args, **kwargs):
+        raise RuntimeError("MySQL no responde")
+
+    monkeypatch.setattr(card_repository, "register_thumbnail_failure", down)
+    card_service.process_pending_thumbnails()
+    (error,) = logs.by_event("thumbnail_failure_not_recorded")
+    assert error["level"] == "ERROR"
+    assert error["context"]["item"] == "PKA-FUE-001"
+
+
+def test_thumbnail_job_logs_its_summary_with_counts(
+    card_service, image_store, logs
+) -> None:
+    _create(card_service)
+    _create(card_service)
+    image_store.saved["img-2"] = b"corrupta"
+    ThumbnailJob(card_service).run()
+    summary = logs.one("thumbnails_processed")
+    assert summary["level"] == "INFO"
+    assert (summary["context"]["processed"], summary["context"]["failed"]) == (1, 1)

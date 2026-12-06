@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useApi } from "../../api/ApiContext";
-import { ApiError } from "../../api/errors";
+import { ApiError, failureMessage } from "../../api/errors";
 import type { CreateLocationResult } from "../../api/types";
 import { useSession } from "../../session/SessionContext";
 import { Alert, Button } from "../../ui";
@@ -48,7 +48,9 @@ function describeSubmitError(error: unknown): {
       return field ? { field, message: error.message } : { message: error.message };
     }
     if (error.status === 409) return { message: error.message };
-    if (error.isNetworkError || error.isServerError) return { message: RETRY_MESSAGE };
+    if (error.isNetworkError || error.isServerError) {
+      return { message: failureMessage(error, RETRY_MESSAGE) };
+    }
     return { message: error.message };
   }
   return { message: RETRY_MESSAGE };

@@ -157,7 +157,8 @@ def test_failed_thumbnail_keeps_the_location_pending_and_retries(
     assert (run.processed, run.failed) == (0, 1)
     assert row["status"] is LocationStatus.PENDING_THUMBNAIL
     assert row["attempts"] == 1
-    assert "MongoDB" in row["last_error"]
+    # Solo el tipo, nunca el texto del error.
+    assert row["last_error"] == "RuntimeError"
 
     image_store.fail_read = False
     assert location_service.process_pending_thumbnails().processed == 0  # aún espera

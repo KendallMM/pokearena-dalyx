@@ -37,6 +37,26 @@ docker compose up --build
 El frontend recarga al guardar. Para aplicar cambios del backend:
 `docker compose up -d --build backend`. Las migraciones se aplican al arrancar.
 
+### Logs
+
+El backend escribe un JSON por línea a stdout. Cada registro lleva hora UTC
+(`timestamp`), severidad, módulo, `correlation_id`, mensaje y contexto con
+`service`, `environment` y `host`. Las excepciones en `ERROR` o `CRITICAL`
+incluyen su traza.
+
+```bash
+docker compose logs -f backend
+```
+
+El nivel mínimo se configura en `.env`:
+
+| Variable | Valores | Default |
+|---|---|---|
+| `LOG_LEVEL` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` | vacío: según `ENVIRONMENT` (`development`=DEBUG, `qa`=INFO, `production`=WARNING) |
+
+Para ver solo lo importante en desarrollo, usa `LOG_LEVEL=INFO`: se ocultan las
+pasadas de las tareas automáticas que no encontraron trabajo.
+
 ## Inicio de sesión con Google
 
 En Google Cloud configura la pantalla de consentimiento y crea un cliente OAuth
