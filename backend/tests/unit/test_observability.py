@@ -371,3 +371,10 @@ def test_formatter_redacts_email_in_message_context_and_traceback() -> None:
     assert f"RuntimeError: Falló para {REDACTED}" in "".join(
         entry["exception"]["stack_trace"]
     )
+
+
+def test_context_redacts_data_in_keys_and_uses_null_for_nonfinite_numbers() -> None:
+    metrics = {"person@example.com": float("nan"), "max": float("inf")}
+    text = JsonFormatter().format(_record(context={"metrics": metrics}))
+    assert "person@example.com" not in text
+    assert json.loads(text)["context"]["metrics"] == {REDACTED: None, "max": None}

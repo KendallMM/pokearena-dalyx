@@ -257,3 +257,18 @@ def test_failed_postpone_is_a_warning_with_the_player(logs) -> None:
     assert service_for(world).deliver("p0").status is DeliveryStatus.UNAVAILABLE
     warning = logs.one("initial_collection_postpone_failed")
     assert warning["context"]["user_id"] == "p0"
+
+
+def test_unexpected_postpone_failure_preserves_delivery_result(
+    logs, monkeypatch
+) -> None:
+    world = World(commons=STARTER_CARD_COUNT - 1)
+
+    def fail_to_postpone(player_id, until):
+        raise TypeError("dato inesperado")
+
+    monkeypatch.setattr(world, "postpone_initial_delivery", fail_to_postpone)
+    assert service_for(world).deliver("p0").status is DeliveryStatus.UNAVAILABLE
+    failure = logs.one("initial_collection_postpone_failed")
+    assert failure["level"] == "ERROR"
+    assert failure["exception"]["type"] == "TypeError"

@@ -8,6 +8,7 @@ import sys
 import traceback
 from contextvars import ContextVar
 from datetime import datetime, timezone
+from math import isfinite
 from typing import Any
 
 correlation_id_var: ContextVar[str | None] = ContextVar("correlation_id", default=None)
@@ -92,14 +93,16 @@ def hide_sensitive_value(value: Any) -> Any:
         return hide_sensitive_text(value)
     if isinstance(value, dict):
         return {
-            str(key): (
-                REDACTED if _is_sensitive_key(str(key)) else hide_sensitive_value(item)
+            hide_sensitive_text(key): (
+                REDACTED if _is_sensitive_key(key) else hide_sensitive_value(item)
             )
-            for key, item in value.items()
+            for key, item in ((str(key), item) for key, item in value.items())
         }
     if isinstance(value, (list, tuple, set)):
         return [hide_sensitive_value(item) for item in value]
-    if value is None or isinstance(value, (bool, int, float)):
+    if isinstance(value, float):
+        return value if isfinite(value) else None
+    if value is None or isinstance(value, (bool, int)):
         return value
     # Cualquier otro objeto se convierte a texto y se revisa como tal.
     return hide_sensitive_text(str(value))

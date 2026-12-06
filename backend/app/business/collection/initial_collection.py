@@ -283,10 +283,13 @@ class InitialCollectionService:
             self._deliveries.postpone_initial_delivery(
                 player_id, now + timedelta(seconds=self._retry_seconds)
             )
-        except ServiceUnavailableError as error:
+        except Exception as error:
             # La entrega sigue pendiente; el planificador la retoma sin esperar.
-            logger.warning(
+            recoverable = isinstance(error, ServiceUnavailableError)
+            logger.log(
+                logging.WARNING if recoverable else logging.ERROR,
                 "No se pudo registrar el intento de colección inicial",
+                exc_info=None if recoverable else error,
                 extra={
                     "context": {
                         "event": "initial_collection_postpone_failed",

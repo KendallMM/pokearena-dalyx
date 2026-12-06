@@ -130,6 +130,26 @@ describe("createHttpClient", () => {
     expect(error.message).toMatch(/No se pudo conectar/);
   });
 
+  it.each([null, { code: 503, message: {}, field: [], correlation_id: 7 }])(
+    "keeps the HTTP status and header reference for an invalid error body (%j)",
+    async (body) => {
+      const fetchFn = vi
+        .fn()
+        .mockResolvedValue(
+          jsonResponse(body, { status: 503, headers: { "X-Correlation-ID": "c-503" } }),
+        );
+      const error = await failure(clientWith(fetchFn).getJson("/x"));
+      expect(error).toBeInstanceOf(ApiError);
+      expect(error).toMatchObject({
+        status: 503,
+        code: "unknown_error",
+        field: null,
+        correlationId: "c-503",
+      });
+      expect(error.message).toMatch(/inesperado/);
+    },
+  );
+
   it("posts a form with the extra headers and without forcing Content-Type", async () => {
     const fetchFn = vi
       .fn()

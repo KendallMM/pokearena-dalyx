@@ -88,19 +88,25 @@ export function createHttpClient({
   }
 
   async function toError(response: Response): Promise<ApiError> {
-    let body: Partial<ApiErrorBody> = {};
+    let body: Partial<Record<keyof ApiErrorBody, unknown>> = {};
     try {
-      body = (await response.json()) as Partial<ApiErrorBody>;
+      const payload: unknown = await response.json();
+      if (payload !== null && typeof payload === "object" && !Array.isArray(payload)) {
+        body = payload as Record<string, unknown>;
+      }
     } catch {
       // El cuerpo no es JSON (por ejemplo, un proxy): mensaje genérico según el estado.
     }
     return new ApiError(
       response.status,
-      body.code ?? "unknown_error",
-      body.message ?? "Ocurrió un error inesperado. Inténtalo de nuevo.",
-      body.field ?? null,
-      // Sin cuerpo JSON, la referencia sale de la cabecera de la respuesta.
-      body.correlation_id ?? response.headers.get(CORRELATION_HEADER),
+      typeof body.code === "string" ? body.code : "unknown_error",
+      typeof body.message === "string"
+        ? body.message
+        : "Ocurrió un error inesperado. Inténtalo de nuevo.",
+      typeof body.field === "string" ? body.field : null,
+      typeof body.correlation_id === "string"
+        ? body.correlation_id
+        : response.headers.get(CORRELATION_HEADER),
     );
   }
 
