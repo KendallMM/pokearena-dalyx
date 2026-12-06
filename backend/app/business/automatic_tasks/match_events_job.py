@@ -7,6 +7,7 @@ from time import monotonic
 from typing import Any, Protocol
 
 from app.business.shared.errors import ServiceUnavailableError
+from app.observability.logging import error_context
 
 logger = logging.getLogger(__name__)
 
@@ -58,5 +59,18 @@ class MatchEventsJob:
                 self.history.store(event, remaining)
                 # Si falla el marcado, el mismo ID permite confirmar la copia en el reintento.
                 self.pending.mark_copied(event.id)
-            except ServiceUnavailableError:
-                logger.warning("El evento de partida %s sigue pendiente", event.id)
+            except ServiceUnavailableError as error:
+                # Esperado: MongoDB o MySQL no responden. Se reintenta en otra pasada.
+                # Un error inesperado llega al planificador, que lo registra una vez.
+                logger.warning(
+                    "El evento de partida %s sigue pendiente",
+                    event.id,
+                    extra={
+                        "context": {
+                            "event": "match_event_pending",
+                            "event_id": event.id,
+                            "match_id": event.match_id,
+                            **error_context(error),
+                        }
+                    },
+                )

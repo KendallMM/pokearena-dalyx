@@ -1,10 +1,13 @@
 """Planificador y trabajo de miniaturas."""
 
+import logging
+import re
 import threading
 
-from app.business.automatic_tasks.scheduler import Scheduler
+from app.business.automatic_tasks.scheduler import Scheduler, job_correlation_id
 from app.business.automatic_tasks.thumbnail_job import ThumbnailJob
 from app.business.catalog.content.cards.models import CreateCard
+from app.observability.logging import correlation_id_var
 from tests.unit.image_helpers import make_image
 
 
@@ -105,3 +108,83 @@ def test_scheduler_runs_jobs_with_independent_intervals(monkeypatch):
         ("match", 6),
         ("expire", 6),
     ]
+
+
+# --- Correlación y logs por pasada -------------------------------
+
+JOB_ID = re.compile(r"^job-(?P<name>[a-z_]+)-[0-9a-f]{8}$")
+
+
+class RecordingJob:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.seen: list[str | None] = []
+
+    def run(self) -> None:
+        self.seen.append(correlation_id_var.get())
+
+
+def test_job_correlation_id_format() -> None:
+    match = JOB_ID.fullmatch(job_correlation_id("thumbnails"))
+    assert match and match["name"] == "thumbnails"
+
+
+def test_each_job_run_has_its_own_correlation_id_and_it_is_reset() -> None:
+    first, second = RecordingJob("match"), RecordingJob("expire")
+    scheduler = Scheduler([first, second], 1)
+    token = correlation_id_var.set("fuera-del-job")
+    try:
+        scheduler.run_once()
+        scheduler.run_once()
+        assert correlation_id_var.get() == "fuera-del-job"
+    finally:
+        correlation_id_var.reset(token)
+    ids = first.seen + second.seen
+    assert len(set(ids)) == 4  # una por job y por pasada
+    assert all(JOB_ID.fullmatch(cid) for cid in first.seen + second.seen)
+    assert all(cid.startswith("job-match-") for cid in first.seen)
+    assert all(cid.startswith("job-expire-") for cid in second.seen)
+    assert correlation_id_var.get() is None
+
+
+def test_job_run_logs_its_duration_in_debug(caplog) -> None:
+    caplog.set_level(logging.DEBUG, logger="app.business.automatic_tasks.scheduler")
+    Scheduler([RecordingJob("match")], 1).run_once()
+    (record,) = [
+        r
+        for r in caplog.records
+        if getattr(r, "context", {}).get("event") == "job_run_completed"
+    ]
+    assert record.levelno == logging.DEBUG
+    assert record.context["job"] == "match"
+    assert record.context["duration_ms"] >= 0
+
+
+class _CorrelationAtEmit(logging.Handler):
+    """Guarda el correlation_id vigente cuando se emite cada registro."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.DEBUG)
+        self.seen: list[tuple[int, str | None]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.seen.append((record.levelno, correlation_id_var.get()))
+
+
+def test_failing_job_logs_the_exception_with_its_correlation_id(caplog) -> None:
+    caplog.set_level(logging.DEBUG, logger="app.business.automatic_tasks.scheduler")
+    capture = _CorrelationAtEmit()
+    job_logger = logging.getLogger("app.business.automatic_tasks.scheduler")
+    job_logger.addHandler(capture)
+    try:
+        Scheduler([FailingJob()], 1).run_once()
+    finally:
+        job_logger.removeHandler(capture)
+    (record,) = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert record.exc_info and record.exc_info[0] is RuntimeError
+    assert record.context == {"event": "job_failed", "job": "failing"}
+    error_ids = [cid for level, cid in capture.seen if level == logging.ERROR]
+    debug_ids = [cid for level, cid in capture.seen if level == logging.DEBUG]
+    assert error_ids[0].startswith("job-failing-")
+    assert debug_ids == error_ids  # la misma pasada
+    assert correlation_id_var.get() is None

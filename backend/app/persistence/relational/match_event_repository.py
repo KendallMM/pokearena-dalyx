@@ -44,9 +44,14 @@ class SqlMatchEventRepository:
                     and_(events.created_at == after.created_at, events.id > after.id),
                 )
             )
-        with self.sessions() as session:
-            row = session.execute(query).one_or_none()
-            return PendingMatchEvent(*row) if row is not None else None
+        try:
+            with self.sessions() as session:
+                row = session.execute(query).one_or_none()
+        except SQLAlchemyError as exc:
+            raise ServiceUnavailableError(
+                "No se pudieron consultar los eventos pendientes."
+            ) from exc
+        return PendingMatchEvent(*row) if row is not None else None
 
     def mark_copied(self, event_id: str) -> None:
         try:

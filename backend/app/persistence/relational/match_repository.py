@@ -1,9 +1,11 @@
 """Persistencia de partidas y participantes."""
 
 from sqlalchemy import insert, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.business.game.matches import MatchEntry
+from app.business.shared.errors import ServiceUnavailableError
 from app.business.shared.ports import Transaction
 from app.persistence.relational.matchmaking_models import (
     match_players,
@@ -22,8 +24,7 @@ class SqlMatchRepository:
             .join(match_players, matches.c.id == match_players.c.match_id)
             .where(matches.c.id == match_id, match_players.c.player_id == player_id)
         )
-        with self.sessions() as session:
-            return session.scalar(query)
+        return self._read(query)
 
     def active(self, player_id: str, tx: Transaction | None = None) -> str | None:
         query = select(match_players.c.match_id).where(
@@ -31,8 +32,17 @@ class SqlMatchRepository:
         )
         if tx is not None:
             return session_of(tx).scalar(query)
-        with self.sessions() as session:
-            return session.scalar(query)
+        return self._read(query)
+
+    def _read(self, query):
+        """Lectura fuera de una transacción. Si MySQL no responde, 503 del dominio."""
+        try:
+            with self.sessions() as session:
+                return session.scalar(query)
+        except SQLAlchemyError as exc:
+            raise ServiceUnavailableError(
+                "No se pudo consultar la partida. Reintenta."
+            ) from exc
 
     def save_initial_state(self, tx: Transaction, match_id: str, state: dict) -> None:
         changed = session_of(tx).execute(
