@@ -5,6 +5,7 @@ cantidad, repetidas y posesión. El jugador siempre sale de las credenciales.
 """
 
 import hashlib
+import logging
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -22,6 +23,8 @@ from app.business.shared.text import normalize_for_search
 
 DECK_SIZE = 12
 MAX_DECK_NAME_LENGTH = 40
+
+logger = logging.getLogger(__name__)
 
 
 class DeckNameConflictError(ConflictError):
@@ -195,6 +198,17 @@ class DeckService:
             cleaned_name,
             deck_name_key(cleaned_name),
             [ids[code] for code in cleaned_codes],
+        )
+        logger.info(
+            "Deck %s creado",
+            stored.id,
+            extra={
+                "context": {
+                    "event": "deck_created",
+                    "user_id": player_id,
+                    "deck_id": stored.id,
+                }
+            },
         )
         return CreatedDeck(stored.id, stored.name, cleaned_codes)
 

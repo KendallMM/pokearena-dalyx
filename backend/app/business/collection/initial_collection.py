@@ -16,6 +16,7 @@ from typing import Protocol
 
 from app.business.catalog.content.cards.card_availability import CardAvailability
 from app.business.shared.errors import ServiceUnavailableError
+from app.observability.logging import error_context
 from app.business.shared.ports import (
     Clock,
     RandomSource,
@@ -220,14 +221,60 @@ class InitialCollectionService:
                         player_id,
                     )
                     # Pasos 38–42: al cerrar sin errores se confirma (COMMIT).
-                    return DeliveryResult.of(DeliveryStatus.DELIVERED)
-        except ServiceUnavailableError:
+                    status = DeliveryStatus.DELIVERED
+        except ServiceUnavailableError as error:
             # Pasos 43–46: falló un paso; todo se deshizo y la entrega sigue
             # pendiente (pasos 47–51). El inicio de sesión continúa.
-            logger.warning("Colección inicial pendiente; se reintentará la entrega")
             status = DeliveryStatus.PENDING
+            self._log_postponed(player_id, status, error_context(error))
+        except Exception:
+            # Como indica la Wiki V5, una falla inesperada tampoco detiene el
+            # inicio de sesión. Se registra con su traceback y la entrega queda
+            # pendiente, igual que si fallara una dependencia.
+            logger.exception(
+                "Falló la entrega de la colección inicial; se reintentará",
+                extra={
+                    "context": {
+                        "event": "initial_collection_failed",
+                        "user_id": player_id,
+                    }
+                },
+            )
+            status = DeliveryStatus.PENDING
+        if status is DeliveryStatus.DELIVERED:
+            logger.info(
+                "Colección inicial entregada",
+                extra={
+                    "context": {
+                        "event": "initial_collection_delivered",
+                        "user_id": player_id,
+                        "cards": self._pack.card_count,
+                        "cubes": self._pack.cubes,
+                    }
+                },
+            )
+            return DeliveryResult.of(status)
+        if status is DeliveryStatus.UNAVAILABLE:
+            self._log_postponed(player_id, status, {})
         self._postpone(player_id, now)
         return DeliveryResult.of(status)
+
+    def _log_postponed(
+        self, player_id: str, status: DeliveryStatus, cause: dict[str, str]
+    ) -> None:
+        """Aviso de entrega pospuesta, con el jugador y, si la hubo, la causa."""
+        logger.warning(
+            "Colección inicial pendiente; se reintentará la entrega",
+            extra={
+                "context": {
+                    "event": "initial_collection_postponed",
+                    "user_id": player_id,
+                    "status": status.value,
+                    "retry_seconds": self._retry_seconds,
+                    **cause,
+                }
+            },
+        )
 
     def _postpone(self, player_id: str, now: datetime) -> None:
         """Pasos 23–26 y 47–50, fuera de la transacción: el planificador espera
@@ -236,5 +283,15 @@ class InitialCollectionService:
             self._deliveries.postpone_initial_delivery(
                 player_id, now + timedelta(seconds=self._retry_seconds)
             )
-        except ServiceUnavailableError:
-            logger.warning("No se pudo registrar el intento de colección inicial")
+        except ServiceUnavailableError as error:
+            # La entrega sigue pendiente; el planificador la retoma sin esperar.
+            logger.warning(
+                "No se pudo registrar el intento de colección inicial",
+                extra={
+                    "context": {
+                        "event": "initial_collection_postpone_failed",
+                        "user_id": player_id,
+                        **error_context(error),
+                    }
+                },
+            )
