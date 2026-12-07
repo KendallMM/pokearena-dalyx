@@ -18,7 +18,9 @@ from app.business.shared.errors import (
     ConflictError,
     NotFoundError,
     ValidationFailedError,
+    ServiceUnavailableError,
 )
+from app.persistence.cache.memory_searches import MemorySearchCache
 
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
@@ -266,3 +268,47 @@ def test_entry_validation(deck_id, active, balance, failure):
         enrolled, created = queue.enter("player", deck_id)
         assert created and enrolled.elo == 550 and enrolled.created_at == NOW
     assert [call[0] for call in calls.mock_calls] == expected
+
+
+def test_consult_only_publishes_after_commit_and_never_after_rollback():
+    cache = MemorySearchCache()
+    repo, manager, clock = Mock(), Mock(), Mock()
+    entry = replace(search("a", 0), last_seen_at=NOW)
+    repo.consult.return_value = entry
+    clock.now.return_value = NOW
+    fail_commit = False
+
+    @contextmanager
+    def transaction():
+        yield Mock()
+        assert cache.read("a")[0] is None
+        if fail_commit:
+            raise ServiceUnavailableError("No se pudo confirmar.")
+
+    manager.begin.side_effect = transaction
+    queue = EloQueue(repo, Mock(), Mock(), Mock(), Mock(), manager, clock, cache=cache)
+    assert queue.consult("a")[0] == entry
+    assert cache.read("a")[0] == entry
+    cache.clear()
+    fail_commit = True
+    with pytest.raises(ServiceUnavailableError):
+        queue.consult("a")
+    assert cache.read("a")[0] is None
+
+
+def test_consult_does_not_repopulate_after_a_concurrent_invalidation():
+    cache = MemorySearchCache()
+    repo, manager, clock = Mock(), Mock(), Mock()
+    repo.consult.return_value = search("a", 0)
+    clock.now.return_value = NOW
+
+    @contextmanager
+    def transaction():
+        yield Mock()
+        # Simula una cancelación después de leer SQL y antes de publicar en memoria.
+        cache.invalidate("a")
+
+    manager.begin.side_effect = transaction
+    queue = EloQueue(repo, Mock(), Mock(), Mock(), Mock(), manager, clock, cache=cache)
+    queue.consult("a")
+    assert cache.read("a")[0] is None

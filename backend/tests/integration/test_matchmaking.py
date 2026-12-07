@@ -13,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pymongo import MongoClient
 from redis.exceptions import ConnectionError as RedisConnectionError
-from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy import delete, event, func, insert, select, update
 
 from app.api.routers.player_searches import get_queue
 from app.business.matchmaking.elo_queue import Search
@@ -29,6 +29,7 @@ from app.composition import build_container
 from app.main import create_app
 from app.persistence.cache.repeated_requests import RedisIdempotencyStore
 from app.persistence.cache.request_limits import RedisRequestLimiter
+from app.persistence.cache.memory_searches import MemorySearchCache
 from app.persistence.relational.matchmaking_models import (
     match_players,
     pending_match_events,
@@ -234,6 +235,152 @@ def test_tournament_search_never_offers_bot(flow):
     )
 
 
+@contextmanager
+def search_statements(sessions):
+    """Cuenta SQL de búsquedas sin incluir el bloqueo de la fila del jugador."""
+    statements = []
+    engine = sessions.kw["bind"]
+
+    def capture(_connection, _cursor, statement, _parameters, _context, _many):
+        normalized = statement.lower().strip()
+        if "match_searches" in normalized:
+            statements.append(normalized)
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        yield statements
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+
+def test_current_cache_avoids_state_reads_but_keeps_activity_and_bot_offer(
+    flow, session_factory
+):
+    api, queue, post, auth, players, decks, _ = flow
+    clock = SearchClock()
+    queue.clock = clock
+    # Controla el vencimiento por separado del reloj de las reglas del juego.
+    queue.cache = MemorySearchCache(timer=lambda: 0)
+    original = post(decks[0][0]).json()
+    with search_statements(queue.searches.sessions) as statements:
+        assert api.get(f"{URL}/actual", headers=auth()).status_code == 200
+        for _ in range(4):
+            clock.advance(14)
+            current = api.get(f"{URL}/actual", headers=auth()).json()
+            assert not current["bot_available"]
+        clock.advance(4)
+        response = api.get(f"{URL}/actual", headers=auth())
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.json()["wait_seconds"] == 60
+    assert response.json()["bot_available"]
+    assert sum(sql.startswith("select") for sql in statements) == 1
+    assert sum(sql.startswith("update") for sql in statements) == 6
+    with session_factory() as session:
+        last_seen = session.scalar(
+            select(match_searches.c.last_seen_at).where(
+                match_searches.c.id == original["id"]
+            )
+        )
+    assert last_seen == clock.now().replace(tzinfo=None)
+    assert queue.expire_abandoned() == 0
+
+
+def test_current_cache_ttl_causes_a_fresh_sql_read(flow):
+    api, queue, post, auth, _, decks, _ = flow
+    timer = [0.0]
+    queue.cache = MemorySearchCache(ttl_seconds=5, timer=lambda: timer[0])
+    post(decks[0][0])
+    with search_statements(queue.searches.sessions) as statements:
+        for instant in (0, 3, 5):
+            timer[0] = instant
+            assert api.get(f"{URL}/actual", headers=auth()).status_code == 200
+    assert sum(sql.startswith("select") for sql in statements) == 2
+
+
+def test_cancel_and_new_search_invalidate_only_the_owners_cache(flow):
+    api, queue, post, auth, players, decks, _ = flow
+    original = post(decks[0][0]).json()
+    post(decks[1][0], player=players[1])
+    for player in players[:2]:
+        assert api.get(f"{URL}/actual", headers=auth(player)).status_code == 200
+    assert queue.cache.read(players[0])[0].status == "waiting"
+    assert api.delete(f"{URL}/{original['id']}", headers=auth()).status_code == 200
+    assert queue.cache.read(players[0])[0] is None
+    assert queue.cache.read(players[1])[0] is not None
+    assert api.get(f"{URL}/actual", headers=auth()).json()["status"] == "cancelled"
+    new = post(decks[0][1], key="new").json()
+    assert queue.cache.read(players[0])[0] is None
+    assert new["id"] != original["id"]
+    assert api.get(f"{URL}/actual", headers=auth()).json()["id"] == new["id"]
+
+
+def test_matchmaking_job_invalidates_both_waiting_states(flow):
+    from app.business.automatic_tasks.matchmaking_job import MatchmakingJob
+
+    api, queue, post, auth, players, decks, _ = flow
+    for index, player in enumerate(players[:2]):
+        post(decks[index][0], player=player)
+        assert (
+            api.get(f"{URL}/actual", headers=auth(player)).json()["status"] == "waiting"
+        )
+    MatchmakingJob(queue).run()
+    for player in players[:2]:
+        assert queue.cache.read(player)[0] is None
+    states = [api.get(f"{URL}/actual", headers=auth(p)).json() for p in players[:2]]
+    assert all(state["status"] == "found" for state in states)
+    assert states[0]["match_id"] == states[1]["match_id"]
+
+
+def test_expiry_clears_cached_waiting_state_without_reviving_activity(flow):
+    api, queue, post, auth, players, decks, _ = flow
+    clock = SearchClock()
+    queue.clock = clock
+    queue.cache = MemorySearchCache(timer=lambda: 0)
+    post(decks[0][0])
+    api.get(f"{URL}/actual", headers=auth())
+    clock.advance(61)
+    stale = api.get(f"{URL}/actual", headers=auth()).json()
+    assert stale["status"] == "waiting" and not stale["bot_available"]
+    assert queue.expire_abandoned() == 1
+    assert queue.cache.read(players[0])[0] is None
+    assert api.get(f"{URL}/actual", headers=auth()).json()["status"] == "expired"
+
+
+def test_accepting_bot_invalidates_cached_waiting_state(flow):
+    api, queue, _, auth, players, decks, _ = flow
+    search, _ = ready_for_bot(queue, players[0], decks[0][0])
+    assert queue.cache.read(players[0])[0].status == "waiting"
+    result = api.post(
+        f"{URL}/{search.id}/bot", headers={**auth(), "Idempotency-Key": "bot"}
+    )
+    assert result.status_code == 201, result.text
+    assert queue.cache.read(players[0])[0] is None
+    current = api.get(f"{URL}/actual", headers=auth()).json()
+    assert current["status"] == "found"
+    assert current["match_id"] == result.json()["match_id"]
+
+
+def test_match_failure_invalidates_cached_error_and_preserves_waiting(
+    flow, monkeypatch
+):
+    api, queue, post, auth, players, decks, _ = flow
+    entries = []
+    for index, player in enumerate(players[:2]):
+        result = post(decks[index][0], player=player).json()
+        entries.append(queue.get(player, result["id"]))
+        api.get(f"{URL}/actual", headers=auth(player))
+
+    def fail(*_args):
+        raise RuntimeError("Error simulado al preparar la partida.")
+
+    monkeypatch.setattr(queue.matches, "create", fail)
+    queue.match_pair(*entries)
+    for player in players[:2]:
+        assert queue.cache.read(player)[0] is None
+        current = api.get(f"{URL}/actual", headers=auth(player)).json()
+        assert current["status"] == "waiting" and current["error"]
+
+
 def test_bot_creation_uses_original_deck_and_recovers_operation(flow, session_factory):
     api, queue, _, auth, players, decks, _ = flow
     search, _ = ready_for_bot(queue, players[0], decks[0][0])
@@ -300,7 +447,21 @@ def test_bot_creation_uses_original_deck_and_recovers_operation(flow, session_fa
     }
     assert view["mode"] == "bot" and view["stake"] is None
     assert len(view["locations"]) == 3 and len(view["hand"]) == 4
-    assert all(set(card) == {"name", "cost", "power"} for card in view["hand"])
+    assert all(
+        set(card)
+        == {
+            "name",
+            "cost",
+            "power",
+            "code",
+            "type",
+            "type_name",
+            "rarity",
+            "rarity_name",
+            "ability_name",
+        }
+        for card in view["hand"]
+    )
     error(api.get(f"{URL}/{search.id}", headers=auth(players[1])), 404)
     with session_factory() as session:
         match = session.execute(select(matches).where(matches.c.id == match_id)).one()
@@ -566,6 +727,30 @@ def mysql_flow(settings, mysql_sessions):
     left = container_for(settings, mysql_sessions).elo_queue
     right = container_for(settings, mysql_sessions).elo_queue
     return mysql_sessions, left, right, players, decks, cards
+
+
+def test_mysql_cache_hit_keeps_activity_even_when_timestamp_is_unchanged(mysql_flow):
+    _, queue, _, players, decks, _ = mysql_flow
+    queue.clock = SearchClock()
+    queue.cache = MemorySearchCache(timer=lambda: 0)
+    queue.enter(players[0], decks[0][0])
+    with search_statements(queue.searches.sessions) as statements:
+        first = queue.consult(players[0])
+        second = queue.consult(players[0])
+    assert first == second
+    assert sum(sql.startswith("select") for sql in statements) == 1
+    assert sum(sql.startswith("update") for sql in statements) == 2
+
+
+def test_mysql_cached_waiting_state_is_rechecked_if_another_process_cancels(mysql_flow):
+    _, first, second, players, decks, _ = mysql_flow
+    first.clock = second.clock = SearchClock()
+    first.cache = MemorySearchCache(timer=lambda: 0)
+    entry, _ = first.enter(players[0], decks[0][0])
+    assert first.consult(players[0])[0].status == "waiting"
+    second.leave(players[0], entry.id)
+    # El UPDATE condicionado detecta el cambio aunque este proceso no se invalidó.
+    assert first.consult(players[0])[0].status == "cancelled"
 
 
 def race(first, second):

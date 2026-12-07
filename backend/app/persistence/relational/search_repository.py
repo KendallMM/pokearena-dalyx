@@ -110,6 +110,8 @@ class SqlSearchRepository:
     def consult(
         self, tx: Transaction, player_id: str, now: datetime, cutoff: datetime
     ) -> Search | None:
+        # Camino completo cuando falta una copia utilizable: registra actividad
+        # y recupera el estado en la misma transacción que abrió EloQueue.
         session = session_of(tx)
         session.execute(
             update(match_searches)
@@ -137,7 +139,40 @@ class SqlSearchRepository:
     ) -> Search | None:
         return self._get(session_of(tx), player_id, search_id, lock=True)
 
+    def touch(
+        self,
+        tx: Transaction,
+        player_id: str,
+        search_id: str,
+        now: datetime,
+        cutoff: datetime,
+    ) -> bool:
+        """Renueva solo la búsqueda cacheada si todavía está esperando y vigente."""
+        # Esta es la parte que conservamos incluso si respondemos desde memoria.
+        # El UPDATE reúne validación y escritura en SQL; no hacemos primero un
+        # SELECT que eliminaría el ahorro de lectura buscado con el caché.
+        # player_id e id limitan la actividad a esa búsqueda del dueño; status y
+        # cutoff impiden reabrir una búsqueda cerrada o abandonada.
+        # rowcount confirma si la fila cumplió las condiciones. Si devuelve False,
+        # EloQueue no reutiliza un estado waiting: vuelve al camino completo.
+        return (
+            session_of(tx)
+            .execute(
+                update(match_searches)
+                .where(
+                    columns.player_id == player_id,
+                    columns.id == search_id,
+                    columns.status == "waiting",
+                    columns.last_seen_at >= naive_utc(cutoff),
+                )
+                .values(last_seen_at=naive_utc(now))
+            )
+            .rowcount
+        ) == 1
+
     def expire(self, tx: Transaction, cutoff: datetime) -> int:
+        # La inactividad se decide con last_seen_at persistido, independiente
+        # del TTL local. EloQueue vacía el caché si esta transacción confirma cambios.
         return (
             session_of(tx)
             .execute(
@@ -228,6 +263,8 @@ class SqlSearchRepository:
 
     def waiting(self, cutoff: datetime | None = None) -> list[Search]:
         """Lee las búsquedas clasificatorias pendientes, de la más antigua a la más nueva."""
+        # El planificador necesita candidatos de SQL, no las copias que se usan
+        # para responder al navegador. Las reservas posteriores vuelven a validar.
         with self._read_session() as session:
             query = select(match_searches).where(
                 columns.status == "waiting", columns.mode == "ranked"
