@@ -49,6 +49,15 @@ class Settings(BaseSettings):
     search_inactivity_seconds: int = Field(default=15, ge=1)
     search_request_limit: int = Field(default=30, ge=1)
     search_request_window_seconds: int = Field(default=60, ge=1)
+    # Vida de cada copia local desde que se guarda; un acierto no la prolonga.
+    # Los 5 s permiten reutilizarla entre consultas del frontend cada 3 s.
+    # Este TTL no determina la inactividad del jugador: eso usa last_seen_at en SQL.
+    # Se configura con SEARCH_CACHE_TTL_SECONDS; se exige un número finito > 0.
+    search_cache_ttl_seconds: float = Field(default=5, gt=0, allow_inf_nan=False)
+    # Límite de entradas por proceso, una por jugador. Al llenarse se expulsa
+    # la menos recientemente usada (LRU); esto acota la cantidad de copias en RAM.
+    # Se configura con SEARCH_CACHE_MAX_ENTRIES y debe permitir al menos una entrada.
+    search_cache_max_entries: int = Field(default=1000, ge=1)
     thumbnail_interval_seconds: float = 5
     thumbnail_batch_size: int = 20
     thumbnail_lease_seconds: int = (
@@ -60,4 +69,6 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     """Devuelve una única instancia de la configuración."""
+    # Este lru_cache evita releer la configuración; es independiente del caché
+    # de búsquedas, cuyas entradas tienen TTL y se invalidan al cambiar de estado.
     return Settings()

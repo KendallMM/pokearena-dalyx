@@ -1,7 +1,7 @@
 """Fila clasificatoria y coordinación del emparejamiento."""
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
 from typing import Protocol
@@ -49,6 +49,18 @@ class Search:
     last_seen_at: datetime | None = None
 
 
+class SearchCache(Protocol):
+    """Copias locales; la revisión impide rellenar después de una invalidación."""
+
+    # El negocio define qué necesita del caché sin importar su implementación.
+    # read entrega el dato y una revisión: store usa esa revisión para rechazar
+    # una copia que se leyó antes de que otra solicitud invalidara el caché.
+    def read(self, player_id: str) -> tuple[Search | None, int]: ...
+    def store(self, search: Search, revision: int) -> None: ...
+    def invalidate(self, *player_ids: str) -> None: ...
+    def clear(self) -> None: ...
+
+
 class SearchRepository(Protocol):
     def operation(
         self, tx: Transaction, player_id: str, key_hash: str
@@ -60,6 +72,14 @@ class SearchRepository(Protocol):
     def consult(
         self, tx: Transaction, player_id: str, now: datetime, cutoff: datetime
     ) -> Search | None: ...
+    def touch(
+        self,
+        tx: Transaction,
+        player_id: str,
+        search_id: str,
+        now: datetime,
+        cutoff: datetime,
+    ) -> bool: ...
     def in_transaction(
         self, tx: Transaction, player_id: str, search_id: str
     ) -> Search | None: ...
@@ -140,6 +160,7 @@ class EloQueue:
         *,
         bot: Bot | None = None,
         inactivity_seconds: int = 15,
+        cache: SearchCache | None = None,
     ) -> None:
         self.searches = searches
         self.decks = decks
@@ -150,6 +171,13 @@ class EloQueue:
         self.clock = clock
         self.bot = bot
         self.inactivity = timedelta(seconds=inactivity_seconds)
+        # Sin caché se conserva el flujo completo por SQL. La optimización es
+        # opcional y no reemplaza las validaciones ni las transacciones del juego.
+        self.cache = cache
+
+    def _invalidate(self, *player_ids: str) -> None:
+        if self.cache is not None:
+            self.cache.invalidate(*player_ids)
 
     def enter(
         self,
@@ -230,6 +258,9 @@ class EloQueue:
                 )
             if key_hash is not None:
                 self.searches.record_operation(tx, search, key_hash)
+        # El bloque anterior ya confirmó la transacción. Invalidar aquí evita
+        # conservar la búsqueda anterior al crear una nueva para este jugador.
+        self._invalidate(player_id)
         created = search.id == proposed.id
         logger.info(
             "Búsqueda %s %s",
@@ -250,12 +281,50 @@ class EloQueue:
 
     def consult(self, player_id: str) -> tuple[Search, int, bool]:
         """Registra actividad vigente y devuelve la búsqueda, la espera y la oferta."""
+        populate = False
+        revision = 0
         with self.transactions.begin() as tx:
+            # Conservamos la serialización con cancelar y asignar partida:
+            # el caché ahorra el SELECT del estado, no este bloqueo de MySQL.
             self.players.lock_players(tx, [player_id])
             now = self.clock.now()
-            search = self._require(
-                self.searches.consult(tx, player_id, now, now - self.inactivity)
+            # Cache-aside: intentamos reutilizar una copia por jugador; si falta
+            # o venció, la implementación devuelve None y consultamos MySQL.
+            cached, revision = (
+                self.cache.read(player_id) if self.cache is not None else (None, 0)
             )
+            search = None
+            if cached is not None:
+                # Incluso un acierto registra actividad en SQL. Si omitiéramos
+                # este UPDATE, el planificador podría expirar a un jugador que
+                # sigue consultando. El WHERE impide revivir búsquedas inactivas.
+                active = self.searches.touch(
+                    tx, player_id, cached.id, now, now - self.inactivity
+                )
+                if active and cached.status == "waiting":
+                    # Actualizamos la copia devuelta, sin renovar el TTL del caché.
+                    search = replace(cached, last_seen_at=now)
+                elif cached.status in {"found", "cancelled", "expired"}:
+                    # Los estados cerrados no necesitan renovar actividad.
+                    # Una nueva búsqueda del mismo jugador invalida esta entrada.
+                    search = cached
+            if search is None:
+                # También volvemos a SQL si la copia decía waiting pero touch
+                # detectó que ya no espera o superó el límite de inactividad.
+                search = self._require(
+                    self.searches.consult(tx, player_id, now, now - self.inactivity)
+                )
+                populate = True
+            logger.debug(
+                "Consulta de búsqueda desde %s", "MySQL" if populate else "memoria"
+            )
+        # Publicamos después del commit para no guardar datos de un rollback.
+        # Si otra operación invalidó mientras leíamos SQL, cambió la revisión y
+        # store rechaza este llenado. Los aciertos no renuevan el TTL.
+        if populate and self.cache is not None:
+            self.cache.store(search, revision)
+        # Estos valores dependen del tiempo actual: calculamos ambos en cada
+        # respuesta para que el contador y la oferta del bot sigan avanzando.
         wait = max(0, int((now - search.created_at).total_seconds()))
         return search, wait, self._offers_bot(search, now)
 
@@ -277,6 +346,7 @@ class EloQueue:
             self.players.lock_players(tx, [player_id])
             cancelled = self.searches.cancel_waiting(tx, player_id, search_id)
             if cancelled is not None:
+                result = cancelled, False
                 search, already_ended = cancelled, False
             else:
                 search = self._require(
@@ -287,6 +357,11 @@ class EloQueue:
                         f"La búsqueda ya encontró la partida {search.match_id}.",
                         "match_id",
                     )
+                result = search, True
+        # La cancelación ya está confirmada: la próxima consulta reconstruye
+        # el estado desde SQL en lugar de devolver el waiting que había en memoria.
+        self._invalidate(player_id)
+        return result
                 already_ended = True
         logger.info(
             "Salida de la búsqueda %s",
@@ -307,6 +382,10 @@ class EloQueue:
         """Marca como expiradas las búsquedas que superaron el límite de inactividad."""
         with self.transactions.begin() as tx:
             expired = self.searches.expire(tx, self.clock.now() - self.inactivity)
+        if expired and self.cache is not None:
+            # La operación es masiva. Vaciar evita consultar IDs solo para invalidar.
+            # Perder copias vigentes solo causa nuevas lecturas; no pierde búsquedas.
+            self.cache.clear()
         if expired:
             logger.info(
                 "%d búsquedas expiradas por inactividad",
@@ -322,6 +401,8 @@ class EloQueue:
         context = {"user_id": player_id, "search_id": search_id}
         try:
             with self.transactions.begin() as tx:
+                # Aceptar el bot es una decisión de negocio: siempre se verifica
+                # contra SQL, aunque la interfaz mostrara una oferta desde el caché.
                 self.players.lock_players(tx, [player_id])
                 previous = self.searches.operation(tx, player_id, operation_key)
                 if previous is not None and previous.match_id:
@@ -386,6 +467,11 @@ class EloQueue:
             raise BotMatchUnavailableError(
                 "No se pudo iniciar la partida contra el bot. Consulta tu búsqueda y reintenta."
             ) from exc
+        finally:
+            # También cubre la recuperación de un COMMIT cuya respuesta se perdió.
+            # finally se ejecuta después de cerrar los bloques transaccionales;
+            # invalidar tras un rollback también es seguro: solo descarta una copia.
+            self._invalidate(player_id)
         self._log_bot_match(match_id, context, recovered=False)
         return match_id
 
@@ -430,6 +516,8 @@ class EloQueue:
         )
 
     def get(self, player_id: str, search_id: str) -> Search:
+        # Los reintentos por identificador consultan el dato vigente de SQL.
+        # El caché local se aplica solo a la consulta periódica de búsqueda actual.
         return self._require(self.searches.get(player_id, search_id))
 
     @staticmethod
@@ -441,6 +529,8 @@ class EloQueue:
     def match_waiting(self) -> None:
         """Lee la fila y procesa las parejas compatibles que encuentre."""
         now = self.clock.now()
+        # La selección de rivales también lee SQL: una copia de la interfaz
+        # nunca decide qué jugadores se reservan ni qué partida se crea.
         pairs = compatible_pairs(self.searches.waiting(now - self.inactivity), now)
         # La duración de la pasada la registra el planificador.
         logger.debug(
@@ -510,6 +600,12 @@ class EloQueue:
                     {"event": "match_pair_recovery_failed", **context},
                 )
             return
+        finally:
+            # Se ejecuta al cerrar las transacciones, incluso la del diagnóstico.
+            # Ambos jugadores pueden tener una copia waiting. Invalidamos a los
+            # dos para mostrar la partida asignada o el nuevo mensaje de error.
+            self._invalidate(first.player_id, second.player_id)
+        logger.info("Partida %s confirmada para %s y %s", match_id, *ids)
         self._log_match_created(match_id, context, recovered=False)
 
     @staticmethod

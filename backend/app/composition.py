@@ -25,6 +25,7 @@ from app.business.automatic_tasks.match_events_job import MatchEventsJob
 from app.persistence.relational.match_event_repository import SqlMatchEventRepository
 from app.persistence.documents.match_events import MongoMatchHistory
 from app.persistence.cache.request_limits import RedisRequestLimiter
+from app.persistence.cache.memory_searches import MemorySearchCache
 from app.persistence.relational.match_repository import SqlMatchRepository
 from app.persistence.relational.search_repository import SqlSearchRepository
 from app.business.automatic_tasks.thumbnail_job import ThumbnailJob
@@ -93,6 +94,8 @@ def build_container(settings: Settings) -> Container:
         settings.match_events_interval_seconds,
     )
     clock = SystemClock()
+    # Redis conserva desafíos, idempotencia y límites de solicitudes. Las copias
+    # del estado de búsqueda se crean por separado con MemorySearchCache abajo.
     redis_client = Redis.from_url(settings.redis_url, decode_responses=True)
     players = SqlPlayerRepository(session_factory)
     card_repository = SqlCardRepository(session_factory)
@@ -168,6 +171,9 @@ def build_container(settings: Settings) -> Container:
         pending_events,
         reference_service,
     )
+    # build_container se llama al crear la aplicación, no en cada petición.
+    # Así este caché dura entre consultas y pertenece a una única EloQueue.
+    # Cada proceso tendría su propia copia; el alcance actual usa un solo proceso.
     elo_queue = EloQueue(
         searches,
         deck_service,
@@ -178,11 +184,17 @@ def build_container(settings: Settings) -> Container:
         clock,
         bot=Bot(CardAvailability(card_repository), SystemRandomSource()),
         inactivity_seconds=settings.search_inactivity_seconds,
+        cache=MemorySearchCache(
+            ttl_seconds=settings.search_cache_ttl_seconds,
+            max_entries=settings.search_cache_max_entries,
+        ),
     )
     return Container(
         elo_queue=elo_queue,
         match_service=match_service,
         matchmaking_scheduler=(
+            # La API y estos trabajos comparten la misma EloQueue y su caché:
+            # asignar partidas o expirar búsquedas invalida las copias de la API.
             Scheduler(
                 [
                     ExpireSearchesJob(elo_queue),

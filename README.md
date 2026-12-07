@@ -106,8 +106,65 @@ elegidas al azar en el servidor entre las cartas disponibles del catálogo, y
 
 ### Búsqueda clasificatoria
 
-Consulta el [contrato y diseño de la búsqueda clasificatoria](backend/MATCHMAKING.md)
-para conocer la API, el algoritmo de Elo y las garantías de concurrencia.
+La [API de búsqueda](backend/app/api/routers/player_searches.py) delega en la
+[fila por Elo](backend/app/business/matchmaking/elo_queue.py), que coordina las
+transacciones de ingreso, cancelación y asignación de partida.
+
+#### Caché en memoria del estado de búsqueda
+
+`GET /v1/busquedas/actual` utiliza **cache-aside** en el backend. La primera
+consulta lee MySQL y, después del commit, guarda una copia por jugador en una
+instancia de `MemorySearchCache`. Las consultas siguientes pueden reutilizarla
+durante `SEARCH_CACHE_TTL_SECONDS` (5 segundos por defecto). Un acierto no renueva
+el vencimiento. El frontend sigue consultando cada 3 segundos y conserva
+`Cache-Control: no-store`; todas las consultas llegan al servidor.
+
+El caché conserva una copia de la búsqueda, no la respuesta HTTP: el tiempo de
+espera y la disponibilidad del bot se calculan en cada respuesta. El Elo incluido
+en esa copia es el valor tomado al ingresar a la fila, no el saldo ni el Elo
+vigente de la cuenta. No se guardan respuestas 404 ni se autoriza ninguna
+operación usando exclusivamente datos de memoria.
+
+La señal de actividad **siempre se verifica en MySQL**. En un acierto se ejecuta
+un UPDATE condicionado al jugador, la búsqueda, el estado `waiting` y el límite
+de inactividad. Si la búsqueda en espera ya no cumple esas condiciones, se vuelve
+a consultar MySQL. Así no se revive una búsqueda abandonada, y una búsqueda
+activa sigue actualizando `last_seen_at` aunque su estado se lea desde memoria.
+El caché ahorra el SELECT del estado; conserva las transacciones, el bloqueo del
+jugador y las escrituras de actividad.
+
+Las entradas se invalidan al cerrar las operaciones de ingreso, cancelación,
+emparejamiento y aceptación del bot. El emparejamiento invalida a ambos jugadores,
+también si debe registrar un error o recuperar un commit con respuesta perdida.
+Cuando la expiración masiva confirma cambios, se vacía el caché completo para no
+añadir consultas de identificadores solo para invalidarlos.
+
+La implementación protege su diccionario con un bloqueo breve entre hilos, sin
+mantenerlo durante consultas SQL. Una revisión global cambia con cada
+invalidación: un lector que comenzó antes del cambio no puede volver a guardar
+su copia antigua. Las listas de cartas se copian al guardar y leer para impedir
+que un consumidor modifique la entrada compartida. El TTL usa un reloj
+monotónico, independiente de ajustes en la hora del servidor.
+
+`SEARCH_CACHE_MAX_ENTRIES` limita el caché a 1,000 jugadores por defecto. Al
+guardar se retiran entradas vencidas y, si falta espacio, la menos recientemente
+utilizada (LRU). Las entradas vencidas nunca se sirven, aunque su retirada física
+se realiza al leerlas o al guardar otra entrada. Ambos ajustes se configuran en
+`.env` y Docker Compose los transmite al backend.
+
+**Alcance de la decisión:** esta optimización local se utiliza con **un solo
+proceso del backend**, como el comando actual de Docker. Al reiniciarlo se pierde
+el caché y se reconstruye desde MySQL. Varias instancias tendrían copias e
+invalidaciones independientes; esta implementación no garantiza que vean el
+mismo estado cacheado al mismo tiempo. Redis conserva sus funciones existentes
+de idempotencia, desafíos y límites de solicitudes.
+
+Esta ampliación del ADR-004 permite copias temporales y reconstruibles en memoria;
+MySQL conserva el estado de negocio autoritativo. El requisito RNF-REN-03 debe
+recoger esa excepción si se adopta este alcance. El TTL limita la duración de una
+copia, pero no convierte el caché en un mecanismo de consistencia estricta entre
+procesos ni frente a escrituras SQL externas. La cancelación, la oferta del bot y
+la asignación de partidas se validan siempre contra MySQL.
 
 #### Prueba manual
 
