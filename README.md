@@ -23,11 +23,12 @@
 Necesitas Docker Engine y Docker Compose. Node.js, Python, MySQL, MongoDB y Redis
 se ejecutan en los contenedores.
 
-Si aún no tienes `.env`, créalo con `cp .env.example .env`. Cambia las contraseñas
-de MySQL y usa un `JWT_SECRET` aleatorio de al menos 32 caracteres. Después:
+Si aún no tienes `.env`, créalo con `cp .env.example .env`. Los secretos están
+en Azure Key Vault ([Secretos](#secretos-con-azure-key-vault)). Después:
 
 ```bash
-docker compose up --build
+az login
+./scripts/dev-up.sh --build
 ```
 
 - Aplicación: http://localhost:5173
@@ -35,7 +36,7 @@ docker compose up --build
 - Estado de la API: http://localhost:8000/health
 
 El frontend recarga al guardar. Para aplicar cambios del backend:
-`docker compose up -d --build backend`. Las migraciones se aplican al arrancar.
+`./scripts/dev-up.sh -d --build backend`. Las migraciones se aplican al arrancar.
 
 ### Logs
 
@@ -56,6 +57,104 @@ El nivel mínimo se configura en `.env`:
 
 Para ver solo lo importante en desarrollo, usa `LOG_LEVEL=INFO`: se ocultan las
 pasadas de las tareas automáticas que no encontraron trabajo.
+
+### Secretos con Azure Key Vault
+
+La contraseña de MySQL y el `JWT_SECRET` se guardan en **Azure Key Vault**
+(`kv-pokearena-dev-dalyx`, grupo `rg-pokegrading-dev`), no en el `.env`. Cada
+integrante los lee con **su propia cuenta del TEC** y un permiso de solo lectura.
+
+```bash
+az login                       # una vez por sesión
+./scripts/dev-up.sh --build    # Windows: .\scripts\dev-up.ps1 --build
+```
+
+#### Guía para integrantes (una sola vez)
+
+1. **Instala la CLI de Azure** (`az`):
+   - Ubuntu: `curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash`
+   - Windows: `winget install -e --id Microsoft.AzureCLI` (luego abre otra terminal)
+   - macOS: `brew install azure-cli`
+2. **Inicia sesión y comprueba el acceso.** Debe mostrar `jwt-secret` y
+   `mysql-password`
+   ```bash
+   az login
+   az keyvault secret list --vault-name kv-pokearena-dev-dalyx --query "[].name" -o tsv
+   ```
+3. **Actualiza el código y tu `.env`.**
+
+    En tu `.env` agrega la línea de abajo y **borra** `MYSQL_PASSWORD` y `JWT_SECRET`. No borres
+   `MYSQL_ROOT_PASSWORD` todavía.
+   ```
+   KEY_VAULT_URL=https://kv-pokearena-dev-dalyx.vault.azure.net/
+   ```
+4. **Ajusta tu base local, sin perder datos.** 
+
+    Tu MySQL se creó con la contraseña vieja; esto cambia la del usuario de la app a la del vault. Las cartas, las imágenes (MongoDB) y demás datos se conservan.
+   - Linux o macOS:
+     ```bash
+     ./scripts/dev-up.sh -d mysql
+     NEW="$(az keyvault secret show --vault-name kv-pokearena-dev-dalyx --name mysql-password --query value -o tsv)"
+     ROOT="$(sed -n 's/^MYSQL_ROOT_PASSWORD=//p' .env)"
+     printf "ALTER USER 'pokearena'@'%%' IDENTIFIED BY '%s';\n" "$NEW" \
+       | docker compose exec -T -e MYSQL_PWD="$ROOT" mysql mysql -uroot
+     ```
+   - Windows (PowerShell):
+     ```powershell
+     .\scripts\dev-up.ps1 -d mysql
+     $new = az keyvault secret show --vault-name kv-pokearena-dev-dalyx --name mysql-password --query value -o tsv
+     $root = (Get-Content .env | Where-Object { $_ -match '^MYSQL_ROOT_PASSWORD=' }) -replace '^MYSQL_ROOT_PASSWORD=', ''
+     "ALTER USER 'pokearena'@'%' IDENTIFIED BY '$new';" | docker compose exec -T -e MYSQL_PWD=$root mysql mysql -uroot
+     ```
+
+   Si tu `MYSQL_USER` no es `pokearena`, cámbialo en el comando. Si prefieres
+   empezar de cero, `docker compose down -v` **borra todos tus datos locales**
+   y no necesitas este paso.
+6. **Arranca la app** con `./scripts/dev-up.sh --build` (Windows:
+   `.\scripts\dev-up.ps1 --build`). En `docker compose logs db-secrets` debe
+   decir *"Contraseña de MySQL entregada desde Key Vault"*. Vuelve a iniciar
+   sesión en la app: el `JWT_SECRET` cambió y las sesiones anteriores ya no
+   sirven.
+
+**Desde ahora, todos los días:** `az login` (si tu sesión venció) y
+`./scripts/dev-up.sh` en lugar de `docker compose up`. Con `KEY_VAULT_URL` en el
+`.env`, `docker compose up` directo falla porque no recibe el acceso al vault.
+
+**Si algo falla:**
+
+| Mensaje | Qué hacer |
+|---|---|
+| *No se pudo obtener el acceso a Key Vault. Ejecuta 'az login'* | Ejecuta `az login` y vuelve a correr el script. |
+| *No se pudo leer el secreto …* al arrancar `db-secrets` o el backend | Pasó más de una hora desde el script (vuelve a ejecutarlo) o tu cuenta no tiene el rol del paso 1. |
+| *Access denied for user 'pokearena'* en el backend | Tu base tiene la contraseña vieja: repite el paso 5. |
+| *Continuous access evaluation … LocationCondition* en un comando `az` | Ejecuta `az logout` y `az login`. No afecta la lectura del vault. |
+| *Permission denied* al ejecutar `./scripts/dev-up.sh` | Usa `bash scripts/dev-up.sh` o da permiso con `chmod +x scripts/dev-up.sh`. |
+| Windows no deja ejecutar el script | `powershell -ExecutionPolicy Bypass -File .\scripts\dev-up.ps1 --build` |
+
+Qué hace al arrancar:
+
+1. `scripts/dev-up.sh` pide con tu `az login` un **token de acceso al vault**
+   (vence en ~1 hora) y se lo pasa a `docker compose up`. Los argumentos que le
+   pases van a `docker compose up`, por ejemplo `-d --build backend`.
+2. El paso `db-secrets` lee `mysql-password` y la deja en un volumen de Docker que
+   solo montan ese paso y MySQL, que la toma con `MYSQL_PASSWORD_FILE`.
+3. El backend lee `mysql-password` y `jwt-secret`
+   (`backend/app/config/key_vault.py`) y arranca.
+
+El token solo se usa al arrancar: la app sigue funcionando cuando vence. Si la
+reinicias después de una hora, vuelve a ejecutar el script. Si el vault o el
+acceso fallan, el arranque se detiene y explica qué revisar.
+
+En el `.env` solo queda `KEY_VAULT_URL`, que no es un secreto. Desplegado en
+Azure, el mismo código usaría la identidad administrada del servicio
+(`DefaultAzureCredential`), sin token ni credenciales.
+
+**Sin Key Vault.** Con `KEY_VAULT_URL` vacío se usan `MYSQL_PASSWORD` y
+`JWT_SECRET` del `.env`, como antes, y basta `docker compose up`.
+
+**Base de datos ya creada.** MySQL solo lee la contraseña al crear su volumen. Si
+tu volumen se creó con otra contraseña, cambia la del usuario a la del vault o
+recrea el volumen (`docker compose down -v` **borra los datos locales**).
 
 ## Inicio de sesión con Google
 

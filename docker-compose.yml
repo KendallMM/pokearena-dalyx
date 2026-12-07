@@ -5,11 +5,19 @@ services:
       - "8000:8000"
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-development}
-      MYSQL_URL: mysql+pymysql://${MYSQL_USER}:${MYSQL_PASSWORD}@mysql:3306/${MYSQL_DATABASE}
+      # Secretos: con KEY_VAULT_URL se leen de Azure Key Vault usando el token que
+      # entrega scripts/dev-up.sh (tu cuenta de Entra ID, vence en ~1 hora). Sin
+      # KEY_VAULT_URL se usan MYSQL_PASSWORD y JWT_SECRET del .env.
+      KEY_VAULT_URL: ${KEY_VAULT_URL:-}
+      KEY_VAULT_ACCESS_TOKEN: ${KEY_VAULT_ACCESS_TOKEN:-}
+      KEY_VAULT_ACCESS_TOKEN_EXPIRES_ON: ${KEY_VAULT_ACCESS_TOKEN_EXPIRES_ON:-}
+      # La URL va sin contraseña; el backend la agrega al arrancar.
+      MYSQL_URL: mysql+pymysql://${MYSQL_USER}@mysql:3306/${MYSQL_DATABASE}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-}
       MONGO_URL: mongodb://mongo:27017
       MONGO_DATABASE: ${MONGO_DATABASE:-pokearena}
       REDIS_URL: redis://redis:6379/0
-      JWT_SECRET: ${JWT_SECRET}
+      JWT_SECRET: ${JWT_SECRET:-}
       JWT_ISSUER: ${JWT_ISSUER:-pokearena}
       JWT_AUDIENCE: ${JWT_AUDIENCE:-pokearena-admin}
       JWT_EXPIRATION_MINUTES: ${JWT_EXPIRATION_MINUTES:-15}
@@ -53,15 +61,38 @@ services:
     depends_on:
       - backend
 
+  # Paso previo: deja la contraseña de MySQL en un volumen de Docker, tomada de
+  # Key Vault (o de MYSQL_PASSWORD si no hay KEY_VAULT_URL), y termina. Se vuelve
+  # a escribir en cada arranque, así que un cambio en el vault se aplica solo.
+  db-secrets:
+    build: ./backend
+    # Escribe en el volumen, que pertenece a root.
+    user: root
+    command: ["python", "-m", "app.config.export_mysql_secret", "/run/db-secrets"]
+    environment:
+      KEY_VAULT_URL: ${KEY_VAULT_URL:-}
+      KEY_VAULT_ACCESS_TOKEN: ${KEY_VAULT_ACCESS_TOKEN:-}
+      KEY_VAULT_ACCESS_TOKEN_EXPIRES_ON: ${KEY_VAULT_ACCESS_TOKEN_EXPIRES_ON:-}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-}
+    volumes:
+      - db_secrets:/run/db-secrets
+    restart: "no"
+
   mysql:
     image: mysql:8.4
     environment:
       MYSQL_DATABASE: ${MYSQL_DATABASE}
       MYSQL_USER: ${MYSQL_USER}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      # La contraseña llega por archivo, no como texto en la configuración.
+      MYSQL_PASSWORD_FILE: /run/db-secrets/mysql_password
+      # La aplicación no usa root: su contraseña se genera al azar y no se guarda.
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
     volumes:
       - mysql_data:/var/lib/mysql
+      - db_secrets:/run/db-secrets:ro
+    depends_on:
+      db-secrets:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
       interval: 10s
@@ -99,3 +130,6 @@ services:
 volumes:
   mysql_data:
   mongo_data:
+  # Solo lo montan db-secrets y MySQL. No queda en el repositorio ni en el .env.
+  # (Un volumen tmpfs no sirve: Docker crea una memoria distinta por contenedor.)
+  db_secrets:

@@ -15,7 +15,6 @@ INCLUDE_FIELD = 1
 # Una actualización por identificador debe encontrar exactamente un documento.
 EXPECTED_MATCHES = 1
 
-
 class MongoImageStore:
     """Implementa el puerto ImageStore.
 
