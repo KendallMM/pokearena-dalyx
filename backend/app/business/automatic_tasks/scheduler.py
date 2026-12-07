@@ -2,11 +2,21 @@
 
 import logging
 import threading
+import uuid
 from collections.abc import Mapping
-from time import monotonic
+from time import monotonic, perf_counter
 from typing import Protocol
 
+from app.observability.logging import correlation_id_var
+
 logger = logging.getLogger(__name__)
+# Caracteres del uuid que identifican una pasada en su correlation_id.
+RUN_ID_LENGTH = 8
+
+
+def job_correlation_id(job_name: str) -> str:
+    """Identificador de una pasada: job-<nombre>-<uuid corto>."""
+    return f"job-{job_name}-{uuid.uuid4().hex[:RUN_ID_LENGTH]}"
 
 
 class Job(Protocol):
@@ -23,6 +33,7 @@ class Scheduler:
     """Corre los trabajos en un hilo propio, fuera del manejo de solicitudes.
 
     Un error en un trabajo se registra y no detiene al planificador ni a los demás.
+    Cada pasada tiene su propio correlation_id, que se restablece al terminar.
     Si hay varias instancias de la API, cada una tiene su planificador; cada trabajo
     debe evitar que dos instancias procesen lo mismo (ver ADR de tareas automáticas).
     """
@@ -47,10 +58,30 @@ class Scheduler:
 
     @staticmethod
     def _run_job(job: Job) -> None:
+        token = correlation_id_var.set(job_correlation_id(job.name))
+        started = perf_counter()
         try:
             job.run()
         except Exception:
-            logger.error("Falló el trabajo %s", job.name, exc_info=True)
+            # Borde del job: aquí se registra la excepción, una sola vez.
+            logger.exception(
+                "Falló el trabajo %s",
+                job.name,
+                extra={"context": {"event": "job_failed", "job": job.name}},
+            )
+        finally:
+            logger.debug(
+                "Pasada del trabajo %s terminada",
+                job.name,
+                extra={
+                    "context": {
+                        "event": "job_run_completed",
+                        "job": job.name,
+                        "duration_ms": round((perf_counter() - started) * 1000, 1),
+                    }
+                },
+            )
+            correlation_id_var.reset(token)
 
     def start(self) -> None:
         """Arranca el hilo. Llamarlo dos veces no crea un segundo hilo."""

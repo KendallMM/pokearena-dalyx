@@ -1,6 +1,7 @@
 """La API usa SQLite para contratos y MySQL real para concurrencia y recuperación."""
 
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -23,6 +24,11 @@ from app.business.shared.errors import (
     ServiceUnavailableError,
 )
 from app.business.automatic_tasks.match_events_job import MatchEventsJob
+from app.business.automatic_tasks.matchmaking_job import (
+    ExpireSearchesJob,
+    MatchmakingJob,
+)
+from app.business.automatic_tasks.scheduler import Scheduler
 from app.persistence.documents.match_events import MongoMatchHistory
 from app.persistence.relational.match_event_repository import SqlMatchEventRepository
 from app.composition import build_container
@@ -653,7 +659,7 @@ def test_openapi_uses_the_common_validation_contract(flow):
     }
 
     success = {"200", "202"}
-    errors = {"400", "401", "403", "404", "409", "429", "503", "4XX"}
+    errors = {"400", "401", "403", "404", "409", "429", "500", "503", "4XX"}
     assert set(operation["responses"]) == success | errors
     for status, response in operation["responses"].items():
         model = "SearchResponse" if status in success else "ErrorResponse"
@@ -1275,3 +1281,221 @@ def test_mysql_match_start_rolls_back_on_state_or_event_failure(
                 )
                 == 0
             )
+
+
+# --- Errores y logs de 4.1.1, 4.1.2, 5.1.1, 5.1.2 y 7.1.1 ---------------------------
+
+JOB_ID = re.compile(r"^job-(?P<job>[a-z_]+)-[0-9a-f]{8}$")
+
+
+def test_entering_the_queue_logs_search_created_without_the_key(flow, logs):
+    api, _, post, auth, players, decks, _ = flow
+    response = api.post(
+        URL,
+        json={"deck_id": decks[0][0]},
+        headers={
+            **auth(),
+            "Idempotency-Key": "clave-busqueda-secreta",
+            "X-Correlation-ID": "q-1",
+        },
+    )
+    assert response.status_code == 202
+    created = logs.one("search_created")
+    assert created["level"] == "INFO"
+    assert created["correlation_id"] == "q-1"
+    assert created["context"]["user_id"] == players[0]
+    assert created["context"]["search_id"] == response.json()["id"]
+    logs.assert_hidden("clave-busqueda-secreta")
+
+
+def test_low_balance_is_400_without_warnings(flow, session_factory, logs):
+    _, _, post, _, players, decks, _ = flow
+    with session_factory.begin() as session:
+        session.execute(update(PlayerRow).values(cubes=7))
+    message = error(post(decks[0][0]), 400, "cubes")
+    assert "Tienes 7 cubos" in message
+    assert logs.by_event("search_created") == []
+    assert logs.at_least("WARNING") == []
+
+
+def test_rate_limit_is_429_with_retry_after_and_a_warning(flow, logs):
+    api, _, post, _, players, decks, _ = flow
+
+    class Deny:
+        window_seconds = 60
+
+        def allow(self, key):
+            return False
+
+    api.app.state.search_limiter = Deny()
+    response = post(decks[0][0])
+    error(response, 429)
+    assert response.headers["Retry-After"] == "60"
+    warning = logs.one("rate_limited")
+    assert warning["level"] == "WARNING"
+    assert warning["context"]["user_id"] == players[0]
+    assert warning["context"]["retry_after_seconds"] == 60
+
+
+def test_limiter_outage_continues_and_logs_the_cause(flow, logs):
+    api, _, post, _, players, decks, _ = flow
+    redis = Mock()
+    redis.eval.side_effect = RedisConnectionError("redis://:clave@redis caído")
+    api.app.state.search_limiter = RedisRequestLimiter(redis, 30, 60)
+    assert post(decks[0][0]).status_code == 202
+    warning = logs.one("rate_limiter_unavailable")
+    assert warning["context"]["user_id"] == players[0]
+    assert warning["context"]["cause_type"] == "ConnectionError"
+    logs.assert_hidden("redis://:clave@")
+
+
+def test_redis_failure_after_commit_warns_with_the_search(flow, logs):
+    api, queue, post, _, players, decks, _ = flow
+    redis = Mock()
+    redis.get.return_value = None
+    redis.set.side_effect = RedisConnectionError()
+    api.app.state.idempotency_store = RedisIdempotencyStore(redis)
+    error(post(decks[0][0]), 503)
+    existing = queue.consult(players[0])[0]
+    warning = logs.one("idempotency_store_failed_after_commit")
+    assert warning["context"]["search_id"] == existing.id
+    assert logs.one("dependency_unavailable")["context"]["dependency"] == "redis"
+
+
+def test_leaving_logs_search_cancelled_and_unknown_search_is_404(flow, logs):
+    api, _, post, auth, players, decks, _ = flow
+    search_id = post(decks[0][0]).json()["id"]
+    assert api.delete(f"{URL}/{search_id}", headers=auth()).status_code == 200
+    api.delete(f"{URL}/{search_id}", headers=auth())
+    first, second = logs.by_event("search_cancelled")
+    assert (first["context"]["already_ended"], second["context"]["already_ended"]) == (
+        False,
+        True,
+    )
+    assert first["context"]["user_id"] == players[0]
+    missing = api.get(f"{URL}/{uuid4()}", headers=auth())
+    assert error(missing, 404, "search_id") == "La búsqueda no existe."
+
+
+def test_expire_job_logs_how_many_searches_it_expired(flow, logs):
+    _, queue, post, _, players, decks, _ = flow
+    clock = SearchClock()
+    queue.clock = clock
+    queue.enter(players[0], decks[0][0])
+    scheduler = Scheduler([ExpireSearchesJob(queue)], 1)
+    scheduler.run_once()
+    assert logs.by_event("searches_expired") == []  # sin trabajo, sin INFO
+    clock.advance(16)
+    scheduler.run_once()
+    expired = logs.one("searches_expired")
+    assert expired["level"] == "INFO"
+    assert expired["context"]["count"] == 1
+    assert JOB_ID.fullmatch(expired["correlation_id"])["job"] == "expire_searches"
+
+
+def test_matchmaking_job_logs_match_created_with_its_job_correlation(flow, logs):
+    _, queue, _, _, players, decks, _ = flow
+    first, _ = queue.enter(players[0], decks[0][0])
+    second, _ = queue.enter(players[1], decks[1][0])
+    Scheduler([MatchmakingJob(queue)], 1).run_once()
+    created = logs.one("match_created")
+    assert created["level"] == "INFO"
+    assert sorted(created["context"]["search_ids"]) == sorted([first.id, second.id])
+    assert created["context"]["match_id"] == queue.get(players[0], first.id).match_id
+    assert JOB_ID.fullmatch(created["correlation_id"])["job"] == "ranked_matchmaking"
+    assert logs.at_least("WARNING") == []
+
+
+def test_unexpected_matchmaking_failure_is_one_error_with_traceback(
+    flow, logs, monkeypatch
+):
+    _, queue, _, _, players, decks, _ = flow
+    first, _ = queue.enter(players[0], decks[0][0])
+    queue.enter(players[1], decks[1][0])
+    monkeypatch.setattr(
+        queue.matches, "create", Mock(side_effect=RuntimeError("estado roto"))
+    )
+    queue.match_waiting()
+    (failure,) = logs.at_least("ERROR")
+    assert failure["context"]["event"] == "match_pair_failed"
+    assert failure["exception"]["type"] == "RuntimeError"
+    assert "estado roto" in "".join(failure["exception"]["stack_trace"])
+    assert queue.get(players[0], first.id).status == "waiting"
+
+
+def test_expected_matchmaking_conflict_is_a_warning_without_traceback(
+    flow, logs, monkeypatch
+):
+    _, queue, _, _, players, decks, _ = flow
+    first, _ = queue.enter(players[0], decks[0][0])
+    queue.enter(players[1], decks[1][0])
+    monkeypatch.setattr(
+        queue.matches,
+        "create",
+        Mock(side_effect=ConflictError("El deck seleccionado ya no está disponible.")),
+    )
+    queue.match_waiting()
+    warning = logs.one("match_pair_failed")
+    assert warning["level"] == "WARNING"
+    assert warning["exception"] is None
+    assert warning["context"]["error_type"] == "ConflictError"
+    assert logs.at_least("ERROR") == []
+    assert queue.get(players[0], first.id).error == (
+        "El deck seleccionado ya no está disponible."
+    )
+
+
+def test_unknown_match_is_404_with_error_response(flow, logs):
+    api, _, _, auth, *_ = flow
+    response = api.get(f"/v1/partidas/{uuid4()}", headers=auth())
+    error(response, 404)
+    assert logs.at_least("WARNING") == []
+
+
+def test_bot_match_logs_bot_match_created(flow, logs):
+    api, queue, _, auth, players, decks, _ = flow
+    search, _ = ready_for_bot(queue, players[0], decks[0][0])
+    response = api.post(
+        f"{URL}/{search.id}/bot",
+        headers={**auth(), "Idempotency-Key": "bot", "X-Correlation-ID": "bot-1"},
+    )
+    assert response.status_code == 201, response.text
+    created = logs.one("bot_match_created")
+    assert created["level"] == "INFO"
+    assert created["correlation_id"] == "bot-1"
+    assert created["context"]["match_id"] == response.json()["match_id"]
+    assert created["context"]["user_id"] == players[0]
+
+
+def test_bot_without_locations_is_503_with_a_warning(flow, session_factory, logs):
+    api, queue, _, auth, players, decks, _ = flow
+    search, _ = ready_for_bot(queue, players[0], decks[0][0])
+    with session_factory.begin() as session:
+        session.execute(update(LocationRow).values(card_limit=0))
+    response = api.post(
+        f"{URL}/{search.id}/bot", headers={**auth(), "Idempotency-Key": "bot"}
+    )
+    assert "ubicaciones disponibles" in error(response, 503)
+    failed = logs.one("bot_match_failed")
+    assert failed["level"] == "WARNING"
+    assert failed["context"]["cause_type"] == "MatchPreparationError"
+    assert logs.by_event("dependency_unavailable") == []
+    assert logs.at_least("ERROR") == []
+
+
+def test_unexpected_bot_failure_is_503_and_one_error_with_traceback(
+    flow, logs, monkeypatch
+):
+    api, queue, _, auth, players, decks, _ = flow
+    search, _ = ready_for_bot(queue, players[0], decks[0][0])
+    monkeypatch.setattr(queue.bot, "prepare", Mock(side_effect=KeyError("carta")))
+    response = api.post(
+        f"{URL}/{search.id}/bot",
+        headers={**auth(), "Idempotency-Key": "bot", "X-Correlation-ID": "bot-x"},
+    )
+    error(response, 503)
+    (failure,) = logs.at_least("ERROR")
+    assert failure["context"]["event"] == "bot_match_failed"
+    assert failure["correlation_id"] == "bot-x"
+    assert failure["exception"]["type"] == "KeyError"
+    assert logs.by_event("dependency_unavailable") == []

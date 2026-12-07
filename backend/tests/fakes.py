@@ -167,7 +167,9 @@ class FakeCardRepository:
             free = row["claimed_until"] is None or row["claimed_until"] <= now
             if row["status"] is CardStatus.PENDING_THUMBNAIL and free:
                 row["claimed_until"] = now + timedelta(seconds=lease_seconds)
-                claimed.append(PendingCard(card_id, row["code"], row["image_id"]))
+                claimed.append(
+                    PendingCard(card_id, row["code"], row["image_id"], row["attempts"])
+                )
             if len(claimed) == limit:
                 break
         return claimed
@@ -213,7 +215,9 @@ class FakeLocationRepository:
             free = row["claimed_until"] is None or row["claimed_until"] <= now
             if row["status"] is LocationStatus.PENDING_THUMBNAIL and free:
                 row["claimed_until"] = now + timedelta(seconds=lease_seconds)
-                claimed.append(PendingLocation(location_id, row["image_id"]))
+                claimed.append(
+                    PendingLocation(location_id, row["image_id"], row["attempts"])
+                )
             if len(claimed) == limit:
                 break
         return claimed

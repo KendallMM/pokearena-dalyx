@@ -1,4 +1,4 @@
-import { ApiError } from "../../api/errors";
+import { ApiError, failureMessage } from "../../api/errors";
 
 export const DECK_SIZE = 12;
 export const DECK_NAME_MAX_LENGTH = 40;
@@ -31,5 +31,5 @@ export function deckErrorMessage(error: unknown): string {
     if (error.isForbidden) return PLAYERS_ONLY_MESSAGE;
     if ([400, 404, 409].includes(error.status)) return error.message;
   }
-  return RETRY_MESSAGE;
+  return failureMessage(error, RETRY_MESSAGE);
 }

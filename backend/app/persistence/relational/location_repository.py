@@ -1,9 +1,12 @@
 """Repositorio de ubicaciones sobre MySQL."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 from sqlalchemy import or_, select, update
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.business.catalog.content.locations.models import (
@@ -52,9 +55,9 @@ class SqlLocationRepository:
         """Guarda la ubicación. Si MySQL no responde, responde 503 sin guardar nada."""
         try:
             return self._insert(location)
-        except DBAPIError as exc:
-            # Errores de la conexión o del motor de MySQL. Los errores del dominio
-            # se propagan sin cambio.
+        except (DBAPIError, PoolTimeoutError) as exc:
+            # Errores de MySQL: conexión, motor o pool sin conexiones libres. Los
+            # errores del dominio se propagan sin cambio.
             raise ServiceUnavailableError(
                 "No se pudo guardar la ubicación. Reintenta."
             ) from exc
@@ -96,14 +99,18 @@ class SqlLocationRepository:
         )
         pending = LocationStatus.PENDING_THUMBNAIL.value
         claimed: list[PendingLocation] = []
-        with self._session_factory.begin() as session:
+        with self._tracking_session() as session:
             candidates = session.execute(
-                select(LocationRow.id, LocationRow.image_id)
+                select(
+                    LocationRow.id,
+                    LocationRow.image_id,
+                    LocationRow.thumbnail_attempts,
+                )
                 .where(LocationRow.status == pending, free)
                 .order_by(LocationRow.id)
                 .limit(limit)
             ).all()
-            for location_id, image_id in candidates:
+            for location_id, image_id, attempts in candidates:
                 result = session.execute(
                     update(LocationRow)
                     .where(
@@ -114,11 +121,15 @@ class SqlLocationRepository:
                     .values(thumbnail_claimed_until=lease_until)
                 )
                 if result.rowcount == 1:
-                    claimed.append(PendingLocation(id=location_id, image_id=image_id))
+                    claimed.append(
+                        PendingLocation(
+                            id=location_id, image_id=image_id, attempts=attempts
+                        )
+                    )
         return claimed
 
     def mark_available(self, location_id: int) -> None:
-        with self._session_factory.begin() as session:
+        with self._tracking_session() as session:
             session.execute(
                 update(LocationRow)
                 .where(
@@ -135,7 +146,7 @@ class SqlLocationRepository:
     def register_thumbnail_failure(
         self, location_id: int, error: str, retry_at: datetime
     ) -> None:
-        with self._session_factory.begin() as session:
+        with self._tracking_session() as session:
             session.execute(
                 update(LocationRow)
                 .where(LocationRow.id == location_id)
@@ -145,3 +156,14 @@ class SqlLocationRepository:
                     thumbnail_claimed_until=naive_utc(retry_at),
                 )
             )
+
+    @contextmanager
+    def _tracking_session(self) -> Iterator[Session]:
+        """Transacción del seguimiento de miniaturas; si MySQL falla, 503 del dominio."""
+        try:
+            with self._session_factory.begin() as session:
+                yield session
+        except SQLAlchemyError as exc:
+            raise ServiceUnavailableError(
+                "No se pudo actualizar el seguimiento de miniaturas."
+            ) from exc

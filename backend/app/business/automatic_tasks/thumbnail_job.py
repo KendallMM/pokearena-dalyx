@@ -32,4 +32,12 @@ class ThumbnailJob:
                 self.name,
                 result.processed,
                 result.failed,
+                extra={
+                    "context": {
+                        "event": "thumbnails_processed",
+                        "job": self.name,
+                        "processed": result.processed,
+                        "failed": result.failed,
+                    }
+                },
             )

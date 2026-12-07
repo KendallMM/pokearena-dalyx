@@ -5,6 +5,7 @@ de autenticación del gateway emite la credencial interna. Aquí se conectan esa
 responsabilidades; sus reglas permanecen en los componentes correspondientes.
 """
 
+import logging
 import secrets
 from dataclasses import asdict
 
@@ -27,6 +28,7 @@ from app.business.shared.errors import (
     NotAuthenticatedError,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/v1", tags=["Jugador"])
 CHALLENGE_COOKIE = "pokearena_google_challenge"
 # Bytes aleatorios del código de un solo uso (unos 43 caracteres en base64).
@@ -133,18 +135,27 @@ def sign_in_google(
     # mensajes 7 y 8: origen, cookie y consumo del código una sola vez (GETDEL).
     nonce = request.cookies.get(CHALLENGE_COOKIE, "")
     origin = request.headers.get("origin")
-    if (
-        (origin and origin != request.app.state.settings.public_app_url.rstrip("/"))
-        or not nonce
-        or len(nonce) > MAX_NONCE_LENGTH
-        or not challenges.consume(nonce)
-    ):
+    # Mismas comprobaciones y orden de siempre; el motivo solo va al log (categoría,
+    # nunca el nonce). Redis se consulta únicamente si lo demás es válido.
+    reason = None
+    if origin and origin != request.app.state.settings.public_app_url.rstrip("/"):
+        reason = "origin_mismatch"
+    elif not nonce:
+        reason = "missing_challenge"
+    elif len(nonce) > MAX_NONCE_LENGTH:
+        reason = "invalid_challenge"
+    elif not challenges.consume(nonce):
+        reason = "expired_challenge"
+    if reason is not None:
         raise NotAuthenticatedError(
-            "El intento de inicio de sesión venció. Inténtalo de nuevo."
+            "El intento de inicio de sesión venció. Inténtalo de nuevo.",
+            reason=reason,
         )
     # Mensajes 8 y 33: solo una identidad verificada permite obtener al jugador.
     # Los errores interrumpen aquí el flujo antes de entregar o emitir credenciales.
     player = sessions.sign_in(body.credential, nonce)
+    # La línea de acceso de esta solicitud lleva el jugador identificado.
+    request.state.user_id = player.id
     # Mensajes 34–35: la API invoca Colección, responsabilidad de su propia HU.
     # Su resultado pendiente/no disponible se comunica junto al acceso exitoso.
     delivery = collections.deliver(player.id)
@@ -155,6 +166,16 @@ def sign_in_google(
     response.headers["Cache-Control"] = "no-store"
     response.headers["Pragma"] = "no-cache"
     response.delete_cookie(CHALLENGE_COOKIE)
+    logger.info(
+        "Inicio de sesión completado",
+        extra={
+            "context": {
+                "event": "player_signed_in",
+                "user_id": player.id,
+                "initial_collection": delivery.status.value,
+            }
+        },
+    )
     # Mensaje 42: la app recibe JWT propio, cuenta y estado de la entrega.
     return SessionResponse(
         **asdict(credential),

@@ -55,6 +55,8 @@ class PendingCard:
     id: int
     code: str
     image_id: str
+    # Intentos fallidos registrados antes de esta reserva.
+    attempts: int = 0
 
     @property
     def label(self) -> str:

@@ -18,6 +18,7 @@ from app.persistence.relational.card_repository import SqlCardRepository
 from app.persistence.relational.location_repository import SqlLocationRepository
 from app.persistence.relational.reference_repository import SqlReferenceRepository
 from tests.builders import real_search_service
+from tests.conftest import assert_error_response
 from tests.fakes import InMemoryIdempotencyStore
 from tests.integration.test_create_card_endpoint import FORM, _post
 from tests.unit.image_helpers import make_image
@@ -260,3 +261,45 @@ def test_image_endpoint_requires_the_admin_role(
         "/admin/cartas/PKA-FUE-001/imagen", headers=_auth(make_token(role="player"))
     )
     assert forbidden.status_code == 403
+
+
+# --- Errores y logs de 2.1.2 Buscar carta -------------------------------------------
+
+
+def test_search_is_logged_only_by_its_access_line(
+    settings, validator, make_token, session_factory, logs
+):
+    client, _ = _build(settings, validator, session_factory)
+    response = client.get(
+        "/admin/cartas",
+        params={"name": "secreto-de-busqueda"},
+        headers={**_auth(make_token(sub="admin-9")), "X-Correlation-ID": "s-1"},
+    )
+    assert response.status_code == 200
+    (access,) = logs.by_event("http_request_completed")
+    assert access["level"] == "INFO"
+    assert access["correlation_id"] == "s-1"
+    assert access["context"]["path"] == "/admin/cartas"
+    assert access["context"]["user_id"] == "admin-9"
+    logs.assert_hidden("secreto-de-busqueda")  # la query string no se registra
+
+
+def test_inverted_range_is_400_with_field_and_no_warning(
+    settings, validator, make_token, session_factory, logs
+):
+    client, _ = _build(settings, validator, session_factory)
+    response = _search(client, make_token(), cost_min=5, cost_max=2)
+    body = assert_error_response(response, 400, "validation_failed")
+    assert body["field"]
+    assert logs.at_least("WARNING") == []
+
+
+def test_unknown_card_image_is_404_with_error_response(
+    settings, validator, make_token, session_factory, logs
+):
+    client, _ = _build(settings, validator, session_factory)
+    response = client.get(
+        "/admin/cartas/PKA-FUE-999/imagen", headers=_auth(make_token())
+    )
+    assert_error_response(response, 404, "not_found")
+    assert logs.at_least("WARNING") == []

@@ -22,6 +22,7 @@ from app.business.shared.errors import (
     ValidationFailedError,
 )
 from app.business.shared.ports import IdempotencyStore, StoredResponse
+from app.observability.logging import error_context
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +50,15 @@ class SearchAccess:
                 IDEMPOTENCY_HEADER,
             )
         logger.info(
-            "Reintento de búsqueda %s desde caché compartida", previous.body["id"]
+            "Reintento de búsqueda %s desde caché compartida",
+            previous.body["id"],
+            extra={
+                "context": {
+                    "event": "idempotent_replay",
+                    "user_id": self.actor.user_id,
+                    "search_id": previous.body["id"],
+                }
+            },
         )
         return previous.body["id"]
 
@@ -59,15 +68,22 @@ class SearchAccess:
         """Guarda el resultado en Redis después de confirmar la operación en MySQL."""
         response.status_code = creation_status if created else 200
         response.headers["Cache-Control"] = "no-store"
+        body = jsonable_encoder(result)
         try:
             self.store.save(
-                self.cache_key,
-                StoredResponse(response.status_code, jsonable_encoder(result)),
-                self.ttl,
+                self.cache_key, StoredResponse(response.status_code, body), self.ttl
             )
         except ServiceUnavailableError:
+            # Se recupera con la misma clave desde MySQL. El 503 lo registra el gateway.
             logger.warning(
-                "La operación de búsqueda quedó registrada únicamente en MySQL"
+                "La operación de búsqueda quedó registrada únicamente en MySQL",
+                extra={
+                    "context": {
+                        "event": "idempotency_store_failed_after_commit",
+                        "user_id": self.actor.user_id,
+                        "search_id": body.get("id") if isinstance(body, dict) else None,
+                    }
+                },
             )
             raise
 
@@ -81,16 +97,26 @@ def require_search_access(
     limiter = request.app.state.search_limiter
     try:
         allowed = limiter is None or limiter.allow(f"match_search:{actor.user_id}")
-    except ServiceUnavailableError:
+    except ServiceUnavailableError as error:
         # ADR-004. Un fallo del limitador permite continuar. La idempotencia
         # sigue siendo obligatoria y devuelve 503 si su acceso a Redis falla.
         logger.warning(
-            "Limitador de búsqueda indisponible; se continúa con la solicitud"
+            "Limitador de búsqueda indisponible; se continúa con la solicitud",
+            extra={
+                "context": {
+                    "event": "rate_limiter_unavailable",
+                    "user_id": actor.user_id,
+                    "dependency": "redis",
+                    **error_context(error),
+                }
+            },
         )
         allowed = True
     if not allowed:
         raise RateLimitError(
-            "Has realizado demasiadas solicitudes de búsqueda. Reintenta en unos segundos."
+            "Has realizado demasiadas solicitudes de búsqueda. Reintenta en unos segundos.",
+            # La ventana del limitador, si la expone, indica cuándo reintentar.
+            retry_after_seconds=getattr(limiter, "window_seconds", None),
         )
     operation_id = request.headers.get(IDEMPOTENCY_HEADER)
     if (

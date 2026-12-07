@@ -1,5 +1,6 @@
 """Idempotencia: una operación repetida devuelve la respuesta guardada."""
 
+import logging
 from dataclasses import dataclass
 from typing import Any
 
@@ -9,8 +10,10 @@ from fastapi.responses import JSONResponse
 
 from app.api.gateway.authentication import require_content_admin, require_player
 from app.business.identity_access.roles import Actor
-from app.business.shared.errors import ValidationFailedError
+from app.business.shared.errors import ServiceUnavailableError, ValidationFailedError
 from app.business.shared.ports import IdempotencyStore, StoredResponse
+
+logger = logging.getLogger(__name__)
 
 IDEMPOTENCY_HEADER = "Idempotency-Key"
 REPLAY_HEADER = "Idempotent-Replayed"
@@ -37,9 +40,23 @@ class IdempotencyContext:
     def respond(self, status_code: int, body: Any) -> JSONResponse:
         """Guarda la respuesta junto al identificador y la devuelve."""
         payload = jsonable_encoder(body)
-        self.store.save(
-            self.key, StoredResponse(status_code, payload), self.ttl_seconds
-        )
+        try:
+            self.store.save(
+                self.key, StoredResponse(status_code, payload), self.ttl_seconds
+            )
+        except ServiceUnavailableError:
+            # La operación ya se completó; un reintento con la misma clave la
+            # repetiría (riesgo aceptado en ADR-004). El 503 lo registra el gateway.
+            logger.warning(
+                "La operación se completó, pero no se guardó su respuesta",
+                extra={
+                    "context": {
+                        "event": "idempotency_store_failed_after_commit",
+                        "status_code": status_code,
+                    }
+                },
+            )
+            raise
         return JSONResponse(status_code=status_code, content=payload)
 
 
@@ -83,6 +100,17 @@ def _open_context(
     key = f"{actor.user_id}:{request.method}:{request.url.path}:{operation_id}"
     stored = store.get(key)
     if stored is not None:
+        # Nunca la clave en claro: la línea de acceso ya identifica la solicitud.
+        logger.info(
+            "Operación repetida; se devuelve la respuesta guardada",
+            extra={
+                "context": {
+                    "event": "idempotent_replay",
+                    "user_id": actor.user_id,
+                    "status_code": stored.status_code,
+                }
+            },
+        )
         raise IdempotentReplay(stored)
     return IdempotencyContext(
         store=store,

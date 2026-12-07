@@ -4,8 +4,12 @@ El puerto del verificador permite autenticar con otro proveedor sin cambiar
 los permisos ni las credenciales internas de las APIs.
 """
 
+import logging
+
 from app.business.identity_access.models import Player
 from app.business.identity_access.ports import IdentityVerifier, PlayerRepository
+
+logger = logging.getLogger(__name__)
 
 
 class SessionService:
@@ -21,4 +25,18 @@ class SessionService:
         identity = self._verifier.verify(credential, nonce)
         # Mensajes 23–33: el correo puede cambiar; proveedor/sub conserva la cuenta.
         player = self._players.find_by_identity(identity.provider, identity.subject)
-        return player if player is not None else self._players.create(identity)
+        if player is not None:
+            return player
+        player = self._players.create(identity)
+        # Solo el identificador interno: nunca correo, nombre ni sub del proveedor.
+        logger.info(
+            "Cuenta de jugador creada",
+            extra={
+                "context": {
+                    "event": "player_created",
+                    "user_id": player.id,
+                    "provider": identity.provider,
+                }
+            },
+        )
+        return player

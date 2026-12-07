@@ -2,6 +2,7 @@
 
 import json
 
+from tests.conftest import assert_error_response
 from tests.unit.image_helpers import make_image
 
 FORM = {
@@ -171,3 +172,47 @@ def test_image_over_5_mb_is_rejected(client, make_token, location_repository) ->
     assert response.status_code == 400
     assert "5 MB" in response.json()["message"]
     assert location_repository.added == []
+
+
+# --- Errores y logs de 2.2.1 Crear ubicación ----------------------------------------
+
+
+def test_created_location_logs_location_created(client, make_token, logs) -> None:
+    response = _post(client, make_token(), **{"X-Correlation-ID": "l-1"})
+    assert response.status_code == 202
+    created = logs.one("location_created")
+    assert created["level"] == "INFO"
+    assert created["correlation_id"] == "l-1"
+    assert created["context"]["location_id"] == 1
+    assert created["context"]["effect_type"] == "type_bonus"
+    assert logs.at_least("WARNING") == []
+
+
+def test_invalid_effect_parameters_are_400_without_warnings(
+    client, make_token, logs
+) -> None:
+    response = _post(client, make_token(), form={**FORM, "effect_parameters": "{x"})
+    body = assert_error_response(response, 400, "validation_failed")
+    assert body["field"] == "effect_parameters"
+    assert logs.by_event("location_created") == []
+    assert logs.at_least("WARNING") == []
+
+
+def test_mysql_down_compensates_the_location_image(
+    client, make_token, location_repository, image_store, logs
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    from app.business.shared.errors import ServiceUnavailableError
+
+    error = ServiceUnavailableError("No se pudo guardar la ubicación. Reintenta.")
+    error.__cause__ = OperationalError("INSERT INTO locations", {}, Exception("x"))
+    location_repository.fail_with = error
+    response = _post(client, make_token())
+    assert_error_response(response, 503, "service_unavailable")
+    assert image_store.deleted == ["img-1"]
+    assert logs.one("image_compensated")["context"]["image_id"] == "img-1"
+    assert logs.one("dependency_unavailable")["context"]["cause_type"] == (
+        "OperationalError"
+    )
+    logs.assert_hidden("INSERT INTO locations")

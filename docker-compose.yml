@@ -26,6 +26,10 @@ services:
       SEARCH_REQUEST_WINDOW_SECONDS: ${SEARCH_REQUEST_WINDOW_SECONDS:-60}
       SEARCH_CACHE_TTL_SECONDS: ${SEARCH_CACHE_TTL_SECONDS:-5}
       SEARCH_CACHE_MAX_ENTRIES: ${SEARCH_CACHE_MAX_ENTRIES:-1000}
+      THUMBNAIL_INTERVAL_SECONDS: ${THUMBNAIL_INTERVAL_SECONDS:-5}
+      # Logging: sin LOG_LEVEL el nivel sale de ENVIRONMENT (development=DEBUG,
+      # qa=INFO, production=WARNING). Los logs salen por consola.
+      LOG_LEVEL: ${LOG_LEVEL:-}
     depends_on:
       mysql:
         condition: service_healthy

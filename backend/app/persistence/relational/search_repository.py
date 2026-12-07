@@ -312,9 +312,14 @@ class SqlSearchRepository:
 
     def record_failure(self, ids: tuple[str, str], message: str) -> None:
         """Registra la causa en las búsquedas que aún esperan rival."""
-        with self.sessions.begin() as session:
-            session.execute(
-                update(match_searches)
-                .where(columns.id.in_(ids), columns.status == "waiting")
-                .values(error=message)
-            )
+        try:
+            with self.sessions.begin() as session:
+                session.execute(
+                    update(match_searches)
+                    .where(columns.id.in_(ids), columns.status == "waiting")
+                    .values(error=message)
+                )
+        except SQLAlchemyError as error:
+            raise ServiceUnavailableError(
+                "No se pudo registrar el fallo del emparejamiento."
+            ) from error

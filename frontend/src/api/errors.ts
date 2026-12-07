@@ -40,3 +40,32 @@ export class ApiError extends Error {
     return this.status >= 500;
   }
 }
+
+/* Mensajes por tipo de error. Cada pantalla conserva su propio texto de
+ * reintento; estos prefijos dicen qué pasó. */
+export const NETWORK_ERROR_PREFIX = "Sin conexión con el servidor.";
+export const SERVICE_UNAVAILABLE_PREFIX =
+  "El servicio no está disponible por el momento.";
+
+/** Agrega la referencia de la solicitud a un error 5xx, para reportarlo a soporte. */
+export function withReference(message: string, error: unknown): string {
+  if (error instanceof ApiError && error.isServerError && error.correlationId) {
+    return `${message} Referencia: ${error.correlationId}`;
+  }
+  return message;
+}
+
+/**
+ * Mensaje para un error de red o del servidor. `retryMessage` es el texto de la
+ * pantalla (qué falló y si se puede reintentar sin duplicar).
+ */
+export function failureMessage(error: unknown, retryMessage: string): string {
+  if (error instanceof ApiError) {
+    if (error.isNetworkError) return `${NETWORK_ERROR_PREFIX} ${retryMessage}`;
+    if (error.status === 503) {
+      return withReference(`${SERVICE_UNAVAILABLE_PREFIX} ${retryMessage}`, error);
+    }
+    return withReference(retryMessage, error);
+  }
+  return retryMessage;
+}

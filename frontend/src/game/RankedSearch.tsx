@@ -3,7 +3,7 @@ import { Link, useNavigate } from "react-router-dom";
 
 import { useOperationKey } from "../admin/cards/operationId";
 import { useApi } from "../api/ApiContext";
-import { ApiError } from "../api/errors";
+import { ApiError, withReference } from "../api/errors";
 import type { MatchSearch } from "../api/searches";
 import type { PlayerDeck } from "../api/types";
 import { Alert, Button, SelectField, Spinner } from "../ui";
@@ -160,7 +160,7 @@ export function RankedSearch({ collectionMessage }: { collectionMessage?: string
       )}
       {error && (
         <Alert variant="error" title="No se pudo completar la solicitud">
-          <p>{error.message}</p>
+          <p>{withReference(error.message, error)}</p>
           {error instanceof ApiError && error.isNotAuthenticated && (
             <Link to="/login">Iniciar sesión</Link>
           )}

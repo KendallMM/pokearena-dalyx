@@ -35,7 +35,10 @@ class Settings(BaseSettings):
 
     # Tiempo que se conserva la respuesta de una operación ya registrada.
     idempotency_ttl_seconds: int = 86400
-    log_level: str = "INFO"
+
+    # Logging. Si LOG_LEVEL está vacío, el nivel depende del ambiente:
+    # development=DEBUG, qa=INFO, production=WARNING.
+    log_level: str | None = None
 
     # Tarea automática de miniaturas (ADR-002). Los valores finales los fija el ADR
     # de tareas automáticas.

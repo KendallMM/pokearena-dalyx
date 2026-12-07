@@ -12,12 +12,14 @@ from app.business.game.match_start import MatchPreparationError
 from app.business.game.matches import MatchService
 from app.business.matchmaking.bot import Bot
 from app.business.shared.errors import (
+    BotMatchUnavailableError,
     ConflictError,
     NotFoundError,
     ServiceUnavailableError,
     ValidationFailedError,
 )
 from app.business.shared.ports import Clock, Transaction, TransactionManager
+from app.observability.logging import error_context
 
 logger = logging.getLogger(__name__)
 MIN_CUBES = 8
@@ -27,6 +29,9 @@ RANGE_INCREMENT = 50
 RANGE_INTERVAL = 10
 MAX_RANGE = 400
 MATCH_FAILURE = "No se pudo crear la partida. La búsqueda sigue en espera."
+# Fallos previstos al crear una partida: se registran en WARNING sin traceback.
+# Cualquier otro es inesperado y se registra con logger.exception.
+EXPECTED_MATCH_ERRORS = (ConflictError, ServiceUnavailableError)
 
 
 @dataclass(frozen=True)
@@ -236,7 +241,17 @@ class EloQueue:
             search = self.searches.add(tx, proposed)
             if search.mode != mode or search.deck_id != deck_id:
                 name = "clasificatoria" if search.mode == "ranked" else "de torneo"
-                logger.info("Conflicto con la búsqueda %s", search.id)
+                logger.info(
+                    "Conflicto con la búsqueda %s",
+                    search.id,
+                    extra={
+                        "context": {
+                            "event": "search_conflict",
+                            "user_id": player_id,
+                            "search_id": search.id,
+                        }
+                    },
+                )
                 raise ConflictError(
                     f"La búsqueda vigente {search.id} es {name} y usa el deck {search.deck_id}. Sal de esa búsqueda antes de continuar.",
                     "deck_id",
@@ -247,7 +262,21 @@ class EloQueue:
         # conservar la búsqueda anterior al crear una nueva para este jugador.
         self._invalidate(player_id)
         created = search.id == proposed.id
-        logger.info("Búsqueda %s %s", search.id, "creada" if created else "reutilizada")
+        logger.info(
+            "Búsqueda %s %s",
+            search.id,
+            "creada" if created else "reutilizada",
+            extra={
+                "context": {
+                    "event": "search_created" if created else "search_reused",
+                    "user_id": player_id,
+                    "search_id": search.id,
+                    "deck_id": search.deck_id,
+                    "mode": search.mode,
+                    "elo": search.elo,
+                }
+            },
+        )
         return search, created
 
     def consult(self, player_id: str) -> tuple[Search, int, bool]:
@@ -318,6 +347,7 @@ class EloQueue:
             cancelled = self.searches.cancel_waiting(tx, player_id, search_id)
             if cancelled is not None:
                 result = cancelled, False
+                search, already_ended = cancelled, False
             else:
                 search = self._require(
                     self.searches.in_transaction(tx, player_id, search_id)
@@ -332,6 +362,21 @@ class EloQueue:
         # el estado desde SQL en lugar de devolver el waiting que había en memoria.
         self._invalidate(player_id)
         return result
+                already_ended = True
+        logger.info(
+            "Salida de la búsqueda %s",
+            search.id,
+            extra={
+                "context": {
+                    "event": "search_cancelled",
+                    "user_id": player_id,
+                    "search_id": search.id,
+                    "already_ended": already_ended,
+                    "status": search.status,
+                }
+            },
+        )
+        return search, already_ended
 
     def expire_abandoned(self) -> int:
         """Marca como expiradas las búsquedas que superaron el límite de inactividad."""
@@ -341,12 +386,19 @@ class EloQueue:
             # La operación es masiva. Vaciar evita consultar IDs solo para invalidar.
             # Perder copias vigentes solo causa nuevas lecturas; no pierde búsquedas.
             self.cache.clear()
+        if expired:
+            logger.info(
+                "%d búsquedas expiradas por inactividad",
+                expired,
+                extra={"context": {"event": "searches_expired", "count": expired}},
+            )
         return expired
 
     def accept_bot(self, player_id: str, search_id: str, key_hash: str) -> str:
         """Reserva la búsqueda y confirma la partida y su clave en la misma transacción."""
         # Separa las claves de ingreso a la fila y las de aceptación del bot.
         operation_key = sha256(f"bot:{search_id}:{key_hash}".encode()).hexdigest()
+        context = {"user_id": player_id, "search_id": search_id}
         try:
             with self.transactions.begin() as tx:
                 # Aceptar el bot es una decisión de negocio: siempre se verifica
@@ -376,7 +428,7 @@ class EloQueue:
                 try:
                     match_id = self.matches.create_against_bot(tx, search, opponent)
                 except MatchPreparationError as exc:
-                    raise ServiceUnavailableError(exc.message) from exc
+                    raise BotMatchUnavailableError(exc.message) from exc
                 except ConflictError as exc:
                     raise ServiceUnavailableError(MATCH_FAILURE) from exc
                 if self.searches.found_bot(tx, search.id, match_id) != 1:
@@ -392,13 +444,27 @@ class EloQueue:
                     self.players.lock_players(tx, [player_id])
                     previous = self.searches.operation(tx, player_id, operation_key)
                     if previous is not None and previous.match_id:
+                        self._log_bot_match(previous.match_id, context, recovered=True)
                         return previous.match_id
-            except ServiceUnavailableError:
-                pass
-            logger.warning("Falló la partida contra el bot (%s)", type(exc).__name__)
-            if isinstance(exc.__cause__, MatchPreparationError):
-                raise exc
-            raise ServiceUnavailableError(
+            except ServiceUnavailableError as recovery_error:
+                logger.warning(
+                    "No se pudo comprobar la partida contra el bot",
+                    extra={
+                        "context": {
+                            "event": "bot_match_recovery_unavailable",
+                            **context,
+                            **error_context(recovery_error),
+                        }
+                    },
+                )
+            self._log_match_failure(
+                "Falló la partida contra el bot",
+                exc,
+                {"event": "bot_match_failed", **context},
+            )
+            if isinstance(exc, BotMatchUnavailableError):
+                raise
+            raise BotMatchUnavailableError(
                 "No se pudo iniciar la partida contra el bot. Consulta tu búsqueda y reintenta."
             ) from exc
         finally:
@@ -406,7 +472,35 @@ class EloQueue:
             # finally se ejecuta después de cerrar los bloques transaccionales;
             # invalidar tras un rollback también es seguro: solo descarta una copia.
             self._invalidate(player_id)
+        self._log_bot_match(match_id, context, recovered=False)
         return match_id
+
+    @staticmethod
+    def _log_bot_match(match_id: str, context: dict, *, recovered: bool) -> None:
+        """Partida contra el bot creada. ``recovered`` indica si ya existía y se
+        recuperó al repetir la operación."""
+        logger.info(
+            "Partida %s contra el bot creada",
+            match_id,
+            extra={
+                "context": {
+                    "event": "bot_match_created",
+                    "match_id": match_id,
+                    "recovered": recovered,
+                    **context,
+                }
+            },
+        )
+
+    @staticmethod
+    def _log_match_failure(message: str, error: Exception, context: dict) -> None:
+        """Fallo previsto: WARNING con tipo y causa. Inesperado: traceback completo."""
+        if isinstance(error, EXPECTED_MATCH_ERRORS):
+            logger.warning(
+                message, extra={"context": {**context, **error_context(error)}}
+            )
+        else:
+            logger.exception(message, extra={"context": context})
 
     @staticmethod
     def _bot_conflict(search: Search) -> ConflictError:
@@ -434,21 +528,23 @@ class EloQueue:
 
     def match_waiting(self) -> None:
         """Lee la fila y procesa las parejas compatibles que encuentre."""
-        logger.debug("Inicio del trabajo de emparejamiento clasificatorio")
         now = self.clock.now()
         # La selección de rivales también lee SQL: una copia de la interfaz
         # nunca decide qué jugadores se reservan ni qué partida se crea.
         pairs = compatible_pairs(self.searches.waiting(now - self.inactivity), now)
-        logger.debug("Emparejamiento clasificatorio: %d parejas candidatas", len(pairs))
+        # La duración de la pasada la registra el planificador.
+        logger.debug(
+            "Emparejamiento clasificatorio: %d parejas candidatas",
+            len(pairs),
+            extra={"context": {"event": "matchmaking_pass", "pairs": len(pairs)}},
+        )
         for first, second in pairs:
             self.match_pair(first, second)
-        logger.debug(
-            "Fin del trabajo de emparejamiento: %d parejas procesadas", len(pairs)
-        )
 
     def match_pair(self, first: Search, second: Search) -> None:
         """Reserva la pareja y registra su partida en la misma transacción."""
         ids = (first.id, second.id)
+        context = {"search_ids": list(ids)}
         try:
             with self.transactions.begin() as tx:
                 # Bloquea a los jugadores antes de reservar para serializar el
@@ -462,7 +558,11 @@ class EloQueue:
                     or self.searches.reserve(tx, ids) != 2
                 ):
                     tx.rollback()
-                    logger.info("Pareja descartada por concurrencia: %s, %s", *ids)
+                    logger.info(
+                        "Pareja descartada por concurrencia: %s, %s",
+                        *ids,
+                        extra={"context": {"event": "match_pair_discarded", **context}},
+                    )
                     return
                 # El gestor confirma al salir del bloque si se actualizaron las dos filas.
                 match_id = self.matches.create(tx, first, second)
@@ -471,8 +571,10 @@ class EloQueue:
         except Exception as error:
             # Guarda el diagnóstico en una transacción aparte para que sobreviva
             # al rollback de la reserva y la creación de la partida.
-            logger.warning(
-                "Transacción interrumpida para %s y %s (%s)", *ids, type(error).__name__
+            self._log_match_failure(
+                f"Transacción interrumpida para {ids[0]} y {ids[1]}",
+                error,
+                {"event": "match_pair_failed", **context},
             )
             try:
                 # Una desconexión durante COMMIT puede dejar la partida confirmada.
@@ -484,16 +586,18 @@ class EloQueue:
                     and confirmed.match_id
                     and confirmed.match_id == rival.match_id
                 ):
-                    logger.info("Partida %s confirmada en MySQL", confirmed.match_id)
+                    self._log_match_created(confirmed.match_id, context, recovered=True)
                     return
                 message = (
                     error.message if isinstance(error, ConflictError) else MATCH_FAILURE
                 )
                 self.searches.record_failure(ids, message)
             except Exception as recovery_error:
-                logger.warning(
-                    "No se pudo comprobar el emparejamiento (%s)",
-                    type(recovery_error).__name__,
+                # La pareja sigue en espera y se reintenta en la siguiente pasada.
+                self._log_match_failure(
+                    "No se pudo comprobar el emparejamiento",
+                    recovery_error,
+                    {"event": "match_pair_recovery_failed", **context},
                 )
             return
         finally:
@@ -502,3 +606,23 @@ class EloQueue:
             # dos para mostrar la partida asignada o el nuevo mensaje de error.
             self._invalidate(first.player_id, second.player_id)
         logger.info("Partida %s confirmada para %s y %s", match_id, *ids)
+        self._log_match_created(match_id, context, recovered=False)
+
+    @staticmethod
+    def _log_match_created(match_id: str, context: dict, *, recovered: bool) -> None:
+        """Pareja emparejada. ``recovered`` indica que la partida se confirmó al
+        revisar un fallo anterior y no en esta pasada."""
+        logger.info(
+            "Partida %s confirmada para %s",
+            match_id,
+            ", ".join(context["search_ids"]),
+            extra={
+                "context": {
+                    "event": "match_created",
+                    "match_id": match_id,
+                    "mode": "ranked",
+                    "recovered": recovered,
+                    **context,
+                }
+            },
+        )

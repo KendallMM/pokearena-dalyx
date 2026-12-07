@@ -69,28 +69,38 @@ class SqlCardSearchRepository:
                 return []
             statement = statement.where(CardRow.id.in_(criteria.card_ids))
 
-        with self._session_factory() as session:
-            return [
-                CardSummary(
-                    id=card.id,
-                    code=card.code,
-                    name=card.name,
-                    cost=card.cost,
-                    power=card.power,
-                    card_type=CardType(code=card_type.code, name=card_type.name),
-                    rarity=Rarity(code=rarity.code, name=rarity.name),
-                    ability=Ability(
-                        code=ability.code,
-                        name=ability.name,
-                        affected_card_type=affected_code,
-                    ),
-                    status=CardStatus(card.status),
-                    thumbnail_attempts=card.thumbnail_attempts,
-                )
-                for card, card_type, rarity, ability, affected_code in session.execute(
-                    statement
-                )
-            ]
+        try:
+            with self._session_factory() as session:
+                return self._summaries(session, statement)
+        except SQLAlchemyError as exc:
+            raise ServiceUnavailableError(
+                "No se pudieron consultar las cartas. Reintenta."
+            ) from exc
+
+    @staticmethod
+    def _summaries(session: Session, statement) -> list[CardSummary]:
+        """Convierte las filas de la consulta en resúmenes de carta."""
+        return [
+            CardSummary(
+                id=card.id,
+                code=card.code,
+                name=card.name,
+                cost=card.cost,
+                power=card.power,
+                card_type=CardType(code=card_type.code, name=card_type.name),
+                rarity=Rarity(code=rarity.code, name=rarity.name),
+                ability=Ability(
+                    code=ability.code,
+                    name=ability.name,
+                    affected_card_type=affected_code,
+                ),
+                status=CardStatus(card.status),
+                thumbnail_attempts=card.thumbnail_attempts,
+            )
+            for card, card_type, rarity, ability, affected_code in session.execute(
+                statement
+            )
+        ]
 
     def find_ids_by_codes(self, codes: list[str]) -> dict[str, int]:
         statement = select(CardRow.code, CardRow.id).where(CardRow.code.in_(codes))
@@ -106,5 +116,10 @@ class SqlCardSearchRepository:
         statement = select(CardRow.image_id).where(CardRow.code == code)
         if only_available:
             statement = statement.where(CardRow.status == CardStatus.AVAILABLE.value)
-        with self._session_factory() as session:
-            return session.scalars(statement).first()
+        try:
+            with self._session_factory() as session:
+                return session.scalars(statement).first()
+        except SQLAlchemyError as exc:
+            raise ServiceUnavailableError(
+                "No se pudo consultar la imagen de la carta. Reintenta."
+            ) from exc
