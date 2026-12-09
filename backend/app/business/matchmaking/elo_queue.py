@@ -346,7 +346,6 @@ class EloQueue:
             self.players.lock_players(tx, [player_id])
             cancelled = self.searches.cancel_waiting(tx, player_id, search_id)
             if cancelled is not None:
-                result = cancelled, False
                 search, already_ended = cancelled, False
             else:
                 search = self._require(
@@ -357,12 +356,10 @@ class EloQueue:
                         f"La búsqueda ya encontró la partida {search.match_id}.",
                         "match_id",
                     )
-                result = search, True
+                already_ended = True
         # La cancelación ya está confirmada: la próxima consulta reconstruye
         # el estado desde SQL en lugar de devolver el waiting que había en memoria.
         self._invalidate(player_id)
-        return result
-                already_ended = True
         logger.info(
             "Salida de la búsqueda %s",
             search.id,
